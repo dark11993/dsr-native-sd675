@@ -33,16 +33,17 @@ Profile Detect(const std::string& soc_model, const std::string& gpu_model, const
 const char* Name(Profile p) { return p == Profile::Sd675Adreno612 ? "Snapdragon 675 / Adreno 612" : "none"; }
 
 const std::vector<std::pair<const char*, const char*>>& Preset(Profile p) {
-    // 396 lines (render_scale 0.48: about 544x304), the engine's own low-quality
+    // 396 lines (render_scale 0.48: about 512x288), the engine's own low-quality
     // switches, no bloom / AO / DoF / motion blur / light shafts, no shadow map pass (the vertex-bound 512 map still cost 4-18 ms), no anisotropic filtering, big
     // textures without their top mip level, a 96 MB geometry cache, and the thread placement for two fast cores
     // (platform.cpp DualFastTuning). fps stays auto (60 / 30 / 20): a fixed 30 on a GPU that renders 15-28 fps shows
     // frames for two, three or four refreshes in an uneven mix (judder); auto moves between rates with even spacing.
     static const std::vector<std::pair<const char*, const char*>> kSd675 = {
-        {"render_scale", "0.42"},    {"performance_mode", "1"}, {"lighter_post_fx", "1"},
+        {"render_scale", "0.40"},    {"performance_mode", "1"}, {"lighter_post_fx", "1"},
         {"shadow_quality", "0"},     {"anisotropy", "0"},       {"texture_mip_skip", "1"},
         {"geo_cache_mb", "96"},      {"fps", "auto"},           {"min_fps", "20"},
-        {"dual_fast_tuning", "1"},   {"depth_discard", "0"},    {"split_submit", "0"},
+        {"dual_fast_tuning", "1"},   {"depth_discard", "0"},    {"split_submit", "1"},
+        {"fsr_half", "0"},
         {"skip_lowres_fx", "1"},  {"skip_prepass", "0"},
     };
     static const std::vector<std::pair<const char*, const char*>> kNone;

@@ -752,6 +752,7 @@ void SetProfileValue(dsr::RuntimeConfig* cfg, const std::string& key, const std:
     else if (key == "min_fps") cfg->min_fps = std::clamp(v, 15, 30);
     else if (key == "dual_fast_tuning") cfg->dual_fast_tuning = v != 0;
     else if (key == "depth_discard") cfg->depth_discard = v != 0;
+    else if (key == "fsr_half") cfg->fsr_half = v != 0;
     else if (key == "skip_lowres_fx") cfg->skip_lowres_fx = v != 0;
     else if (key == "skip_prepass") cfg->skip_prepass = std::clamp(v, 0, 2);
     else if (key == "split_submit") cfg->split_submit = std::clamp(v, 0, 2);
@@ -772,7 +773,7 @@ void ApplyDeviceProfile(const std::string& path, dsr::RuntimeConfig* cfg, const 
             while (fgets(line, sizeof(line), rf)) text += line;
             fclose(rf);
         }
-        if (text.find("device_profile_applied = sd675v5") == std::string::npos &&
+        if (text.find("device_profile_applied = sd675v6") == std::string::npos &&
             text.find("device_profile_applied = sd675") != std::string::npos) {
             // v1 files also get v2's shadow change and v3's depth_discard / split_submit; v4: render scale 0.42, the
             // quarter-size effect buffers not drawn, depth pre-pass kept (skip_prepass 0: no gain on Adreno).
@@ -788,8 +789,13 @@ void ApplyDeviceProfile(const std::string& path, dsr::RuntimeConfig* cfg, const 
             // v5: depth_discard off again (it guessed wrong on a 136x76 pass, and a GPU fault came right after; the
             // bandwidth it saved was ~10 MB/s).
             if (SaveSetting(path, "depth_discard", "0")) SetProfileValue(cfg, "depth_discard", "0");
-            SaveSetting(path, "device_profile_applied", "sd675v5");
-            LOGI(kTag, "device profile: preset v5 applied (render_scale 0.42, skip_lowres_fx 1, skip_prepass 0, depth_discard 0)");
+            // v6: render_scale 0.40 (the lowest allowed), split_submit 1 (a 753-draw single submission was the last
+            // thing before a GPU fault, twice with split_submit 0), fsr_half 0 (FP16 FSR drew red/green noise).
+            for (const auto& kv : {std::pair<const char*, const char*>{"render_scale", "0.40"},
+                                   {"split_submit", "1"}, {"fsr_half", "0"}})
+                if (SaveSetting(path, kv.first, kv.second)) SetProfileValue(cfg, kv.first, kv.second);
+            SaveSetting(path, "device_profile_applied", "sd675v6");
+            LOGI(kTag, "device profile: preset v6 applied (render_scale 0.40, split_submit 1, fsr_half 0)");
         }
         return;
     }
@@ -806,7 +812,7 @@ void ApplyDeviceProfile(const std::string& path, dsr::RuntimeConfig* cfg, const 
         SetProfileValue(cfg, key, value);
         set++;
     }
-    SaveSetting(path, "device_profile_applied", "sd675v5");
+    SaveSetting(path, "device_profile_applied", "sd675v6");
     LOGI(kTag, "device profile: %d settings set and written to %s (edit or delete them freely; they are not set "
          "again)", set, path.c_str());
 }
