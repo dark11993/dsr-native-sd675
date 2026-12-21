@@ -752,6 +752,8 @@ void SetProfileValue(dsr::RuntimeConfig* cfg, const std::string& key, const std:
     else if (key == "min_fps") cfg->min_fps = std::clamp(v, 15, 30);
     else if (key == "dual_fast_tuning") cfg->dual_fast_tuning = v != 0;
     else if (key == "depth_discard") cfg->depth_discard = v != 0;
+    else if (key == "skip_lowres_fx") cfg->skip_lowres_fx = v != 0;
+    else if (key == "skip_prepass") cfg->skip_prepass = std::clamp(v, 0, 2);
     else if (key == "split_submit") cfg->split_submit = std::clamp(v, 0, 2);
     else if (key == "fps" && value == "auto") {
         cfg->dynamic_fps = true;
@@ -770,17 +772,21 @@ void ApplyDeviceProfile(const std::string& path, dsr::RuntimeConfig* cfg, const 
             while (fgets(line, sizeof(line), rf)) text += line;
             fclose(rf);
         }
-        if (text.find("device_profile_applied = sd675v3") == std::string::npos &&
+        if (text.find("device_profile_applied = sd675v4") == std::string::npos &&
             text.find("device_profile_applied = sd675") != std::string::npos) {
-            // v1 files also get v2's shadow change; v3: render scale 0.48, depth_discard, no split submits.
-            if (text.find("device_profile_applied = sd675\n") != std::string::npos &&
-                SaveSetting(path, "shadow_quality", "0"))
-                SetProfileValue(cfg, "shadow_quality", "0");
-            for (const auto& kv : {std::pair<const char*, const char*>{"render_scale", "0.48"},
-                                   {"depth_discard", "1"}, {"split_submit", "0"}})
+            // v1 files also get v2's shadow change and v3's depth_discard / split_submit; v4: render scale 0.42, the
+            // quarter-size effect buffers not drawn, depth pre-pass kept (skip_prepass 0: no gain on Adreno).
+            const bool v1 = text.find("device_profile_applied = sd675\n") != std::string::npos;
+            const bool older = v1 || text.find("device_profile_applied = sd675v2") != std::string::npos;
+            if (v1 && SaveSetting(path, "shadow_quality", "0")) SetProfileValue(cfg, "shadow_quality", "0");
+            if (older)
+                for (const auto& kv : {std::pair<const char*, const char*>{"depth_discard", "1"}, {"split_submit", "0"}})
+                    if (SaveSetting(path, kv.first, kv.second)) SetProfileValue(cfg, kv.first, kv.second);
+            for (const auto& kv : {std::pair<const char*, const char*>{"render_scale", "0.42"},
+                                   {"skip_lowres_fx", "1"}, {"skip_prepass", "0"}})
                 if (SaveSetting(path, kv.first, kv.second)) SetProfileValue(cfg, kv.first, kv.second);
-            SaveSetting(path, "device_profile_applied", "sd675v3");
-            LOGI(kTag, "device profile: preset v3 applied (render_scale 0.48, depth_discard 1, split_submit 0)");
+            SaveSetting(path, "device_profile_applied", "sd675v4");
+            LOGI(kTag, "device profile: preset v4 applied (render_scale 0.42, skip_lowres_fx 1, skip_prepass 0)");
         }
         return;
     }
@@ -797,7 +803,7 @@ void ApplyDeviceProfile(const std::string& path, dsr::RuntimeConfig* cfg, const 
         SetProfileValue(cfg, key, value);
         set++;
     }
-    SaveSetting(path, "device_profile_applied", "sd675v3");
+    SaveSetting(path, "device_profile_applied", "sd675v4");
     LOGI(kTag, "device profile: %d settings set and written to %s (edit or delete them freely; they are not set "
          "again)", set, path.c_str());
 }
@@ -1019,6 +1025,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "fsr_half")) cfg->fsr_half = v != 0;
             else if (!strcmp(key, "shadow_quality")) cfg->shadow_quality = std::clamp(v, 0, 3);
             else if (!strcmp(key, "skip_prepass")) cfg->skip_prepass = std::clamp(v, 0, 2);
+            else if (!strcmp(key, "skip_lowres_fx")) cfg->skip_lowres_fx = v != 0;
             else if (!strcmp(key, "skip_hidden")) cfg->skip_hidden = std::clamp(v, 0, 2);
             else if (!strcmp(key, "performance_mode")) cfg->performance_mode = v != 0;
             else if (!strcmp(key, "texture_mip_skip")) cfg->texture_mip_skip = std::clamp(v, 0, 1);

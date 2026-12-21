@@ -1081,6 +1081,8 @@ public:
         StartRecorder();
         ResetTransient();
         list_counter_++;
+        main_w_prev_ = main_w_cur_;
+        main_w_cur_ = 0;
         // Each submitted list starts with no sampler pool until it binds one (its recording re-binds the pool its
         // command buffer had bound): sampler ids then resolve as before pools were tracked. Lists it calls
         // inherit its pool.
@@ -3625,7 +3627,8 @@ private:
     void SaveShaderCache() {
         if (shader_cache_saving_.exchange(true)) return;
         std::thread([this] {
-            shader::DiskCache().Flush();
+            const size_t n = shader::DiskCache().Flush();
+            if (n) LOGI(kTag, "shader disk cache: %zu new translations written (%zu on disk)", n, shader::DiskCache().Entries());
             shader_cache_saving_ = false;
         }).detach();
     }
@@ -7365,7 +7368,8 @@ private:
                h == 0x82aa25701a19c22bull;
     }
     bool no_bloom_ = false;
-    uint64_t bloom_skipped_ = 0;
+    uint64_t bloom_skipped_ = 0, lowres_fx_skipped_ = 0;
+    uint32_t main_w_cur_ = 0, main_w_prev_ = 0;  // widest colour+depth target of this / the last list (skip_lowres_fx)
     // A colour target the game would have drawn into, cleared to transparent black instead (a pending clear done at
     // the next pass boundary: no pass of its own).
     void BlackOut(Image& img, int layer, int level) {
@@ -7618,6 +7622,17 @@ private:
                     LOGI(kTag, "shadow_quality 0: the shadow map pass (%dx%d) is not drawn", depth_peek->width,
                          depth_peek->height);
                 shadow_draws_skipped_++;
+                return;
+            }
+        }
+        // skip_lowres_fx: draws into the quarter-size effect buffers (colour + the game's downsampled depth, tested
+        // but not written) are not drawn; "quarter" = at most a third of the widest target of the last list.
+        if (st_.num_rt > 0 && depth_peek && HasDepth(depth_peek->nvn_format)) {
+            if (depth_peek->width > main_w_cur_) main_w_cur_ = depth_peek->width;
+            if (dsr::GetRuntime().config.skip_lowres_fx && depth_peek->fragdepth_written && st_.depth.depth_test &&
+                !st_.depth.depth_write && st_.program[1] && main_w_prev_ >= 384 && depth_peek->width * 3 <= main_w_prev_) {
+                if (lowres_fx_skipped_++ == 0) LOGI(kTag, "skip_lowres_fx: draws into the %ux%u effect buffer not drawn",
+                                                    depth_peek->width, depth_peek->height);
                 return;
             }
         }

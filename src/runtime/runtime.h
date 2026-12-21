@@ -192,6 +192,10 @@ struct RuntimeConfig {
     // switches; read at start-up), and no bloom (its passes are skipped by vk_backend.cpp: the engine's bloom switch
     // is never read). The menu turns it on with performance mode on GPUs without BC support.
     bool lighter_post_fx = false;
+    // skip_lowres_fx = 1: the particle / fog / glow draws into the game's quarter-size effect buffers (tested against
+    // their own downsampled depth) are not drawn; those buffers stay cleared, so the final combine adds nothing. They
+    // took 3-9 ms of an Adreno 612 frame in boss fights (more with many particles). No smoke, fog or glow effects.
+    bool skip_lowres_fx = false;
     // skip_intro = 1: the company logos at the start are skipped (straight to the title movie).
     bool skip_intro = false;
     // geo_cache_mb (settings menu "Geometry cache", from pull request #47): size of the geometry cache (vertex / index
