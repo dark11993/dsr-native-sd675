@@ -751,6 +751,8 @@ void SetProfileValue(dsr::RuntimeConfig* cfg, const std::string& key, const std:
     else if (key == "geo_cache_mb") cfg->geo_cache_mb = std::clamp(v, 32, 512);
     else if (key == "min_fps") cfg->min_fps = std::clamp(v, 15, 30);
     else if (key == "dual_fast_tuning") cfg->dual_fast_tuning = v != 0;
+    else if (key == "depth_discard") cfg->depth_discard = v != 0;
+    else if (key == "split_submit") cfg->split_submit = std::clamp(v, 0, 2);
     else if (key == "fps" && value == "auto") {
         cfg->dynamic_fps = true;
         cfg->unlocked_fps = false;
@@ -768,11 +770,17 @@ void ApplyDeviceProfile(const std::string& path, dsr::RuntimeConfig* cfg, const 
             while (fgets(line, sizeof(line), rf)) text += line;
             fclose(rf);
         }
-        if (text.find("device_profile_applied = sd675\n") != std::string::npos &&
-            text.find("device_profile_applied = sd675v2") == std::string::npos) {
-            if (SaveSetting(path, "shadow_quality", "0")) SetProfileValue(cfg, "shadow_quality", "0");
-            SaveSetting(path, "device_profile_applied", "sd675v2");
-            LOGI(kTag, "device profile: preset v2 applied (shadow_quality 0)");
+        if (text.find("device_profile_applied = sd675v3") == std::string::npos &&
+            text.find("device_profile_applied = sd675") != std::string::npos) {
+            // v1 files also get v2's shadow change; v3: render scale 0.48, depth_discard, no split submits.
+            if (text.find("device_profile_applied = sd675\n") != std::string::npos &&
+                SaveSetting(path, "shadow_quality", "0"))
+                SetProfileValue(cfg, "shadow_quality", "0");
+            for (const auto& kv : {std::pair<const char*, const char*>{"render_scale", "0.48"},
+                                   {"depth_discard", "1"}, {"split_submit", "0"}})
+                if (SaveSetting(path, kv.first, kv.second)) SetProfileValue(cfg, kv.first, kv.second);
+            SaveSetting(path, "device_profile_applied", "sd675v3");
+            LOGI(kTag, "device profile: preset v3 applied (render_scale 0.48, depth_discard 1, split_submit 0)");
         }
         return;
     }
@@ -789,7 +797,7 @@ void ApplyDeviceProfile(const std::string& path, dsr::RuntimeConfig* cfg, const 
         SetProfileValue(cfg, key, value);
         set++;
     }
-    SaveSetting(path, "device_profile_applied", "sd675v2");
+    SaveSetting(path, "device_profile_applied", "sd675v3");
     LOGI(kTag, "device profile: %d settings set and written to %s (edit or delete them freely; they are not set "
          "again)", set, path.c_str());
 }
