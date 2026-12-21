@@ -76,7 +76,7 @@ static void TestDeviceProfile() {
     {
         bool scale = false, shadow = false, fps_auto = false;
         for (const auto& [k, v] : dsr::device::Preset(Profile::Sd675Adreno612)) {
-            scale |= !strcmp(k, "render_scale") && !strcmp(v, "0.40");
+            scale |= !strcmp(k, "render_scale") && !strcmp(v, "0.36");
             shadow |= !strcmp(k, "shadow_quality") && !strcmp(v, "0");
             fps_auto |= !strcmp(k, "fps") && !strcmp(v, "auto");
         }

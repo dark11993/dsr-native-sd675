@@ -12349,9 +12349,13 @@ private:
                                        FloatBits(1.0f / iw), FloatBits(-1.0f / ih), FloatBits(-1.0f / iw),
                                        FloatBits(2.0f / ih), FloatBits(1.0f / iw), FloatBits(2.0f / ih), FloatBits(0.0f),
                                        FloatBits(4.0f / ih), 0, 0};
-            const float stops = 2.0f * (1.0f - 0.70f);  // 0 stops = the sharpest
+            const int sharp = std::clamp(c.fsr_sharpness, 0, 100);
+            const float stops = 2.0f * (1.0f - float(sharp) / 100.0f);  // 0 stops = the sharpest
             const uint32_t rcas[4] = {FloatBits(std::exp2(-stops)), 0, 0, 0};
-            done = PostPass(kPostEasu, *in, post_fsr_tmp_, easu, 16) && PostPass(kPostRcas, post_fsr_tmp_, dst, rcas, 4);
+            if (sharp == 0)  // no sharpening: EASU straight into the screen image, no RCAS pass
+                done = PostPass(kPostEasu, *in, dst, easu, 16);
+            else
+                done = PostPass(kPostEasu, *in, post_fsr_tmp_, easu, 16) && PostPass(kPostRcas, post_fsr_tmp_, dst, rcas, 4);
         } else if (c.fsr && !fsr_ready_) {
             LogOnce("fsr_missing", "fsr: FSR 1 is not available (not in this build, or its shaders failed): plain blit");
         }

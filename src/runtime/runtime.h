@@ -91,6 +91,9 @@ struct RuntimeConfig {
     // fsr_half: FSR 1 in half precision (colours and weights at 16 bits, positions at 32: up to twice as fast on
     // Mali and Adreno); 0 = the full-precision shaders.
     bool fsr_half = true;
+    // fsr_sharpness 0-100 (default 70): FSR 1's RCAS sharpening; 0 leaves the RCAS pass out (EASU draws to the screen image,
+    // ~1 ms of Adreno 612 GPU time saved).
+    int fsr_sharpness = 70;
     // shadow_quality: 0 = no shadows (the shadow map pass is not drawn, lookups say "lit"), 1 = 512, 2 = 1024,
     // 3 = the game's 2048 (1024 with performance_mode).
     int shadow_quality = 3;
@@ -105,7 +108,7 @@ struct RuntimeConfig {
     int skip_hidden = 0;
     int render_width = 1280;  // the game's render size once aspect_ratio and render_scale are applied
     int render_height = 720;
-    float render_scale = 1.0f;  // settings render_scale: 0.4 - 1.0 of the game's 720-line resolution
+    float render_scale = 1.0f;  // settings render_scale: 0.3 - 1.0 of the game's 720-line resolution
     // GPU driver: settings.txt `gpu_driver` (a file in DSRNative/drivers, or "system"). The Android front end
     // copies (or unzips) it into the app's private folder: gpu_driver_dir (ends in '/') holds gpu_driver_lib.
     // Empty gpu_driver_lib: the system driver.
