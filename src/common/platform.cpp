@@ -329,6 +329,25 @@ int SlowCoreCount() {
 #endif
 }
 
+bool DualFastTuning() {
+#if defined(__ANDROID__)
+    static const bool on = [] {
+        const FastCores& fc = GetFastCores();
+        const bool want = dsr::GetRuntime().config.dual_fast_tuning;
+        const bool on = want && fc.count == 2 && fc.slow_count >= 4;
+        if (want)
+            LOGI("platform", "dual_fast_tuning: %s (%d fast cores, %d efficiency cores)",
+                 on ? "on: render thread kept on the fast cores, pipeline compilers on the efficiency cores"
+                    : "off: this chip does not have two fast cores and four or more efficiency cores",
+                 fc.count, fc.slow_count);
+        return on;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
 bool LightHelpers() {
     static const bool light = [] {
         const int mode = dsr::GetRuntime().config.cpu_scaling;

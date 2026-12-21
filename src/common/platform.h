@@ -60,6 +60,8 @@ void ApplyCoreLimit();
 int UsableCpus();
 // Fast cores in use (after fast_core_limit); 0: the chip has one kind of core.
 int FastCoreCount();
+// dual_fast_tuning is on and the chip has exactly two fast cores and four or more efficiency cores (logged once).
+bool DualFastTuning();
 // Light helper threads (cpu_scaling): true when helpers should be fewer and kept on the efficiency cores.
 bool LightHelpers();
 // Efficiency cores the app may use (0: none known).

@@ -1,0 +1,46 @@
+#include "common/device_profile.h"
+
+#include <algorithm>
+#include <cctype>
+
+namespace dsr::device {
+namespace {
+std::string Lower(std::string s) {
+    for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+}  // namespace
+
+Profile Detect(const std::string& soc_model, const std::string& gpu_model, const std::string& setting) {
+    const std::string mode = Lower(setting);
+    if (mode == "off") return Profile::None;
+    if (mode == "sd675") return Profile::Sd675Adreno612;
+    const std::string gpu = Lower(gpu_model), soc = Lower(soc_model);
+    // "Adreno612", "Adreno (TM) 612", "Turnip Adreno (TM) 612": the 612 must not start a longer number.
+    if (gpu.find("adreno") != std::string::npos) {
+        const size_t at = gpu.find("612");
+        if (at != std::string::npos && (at + 3 >= gpu.size() || !std::isdigit(static_cast<unsigned char>(gpu[at + 3]))))
+            return Profile::Sd675Adreno612;
+        return Profile::None;  // a different Adreno: the GPU file is authoritative
+    }
+    if (gpu.empty() && soc == "sm6150") return Profile::Sd675Adreno612;
+    return Profile::None;
+}
+
+const char* Name(Profile p) { return p == Profile::Sd675Adreno612 ? "Snapdragon 675 / Adreno 612" : "none"; }
+
+const std::vector<std::pair<const char*, const char*>>& Preset(Profile p) {
+    // 480p (0.67 of 720 lines: the game's size comes out at 856x480), the engine's own low-quality switches, no
+    // bloom / AO / DoF / motion blur / light shafts, 1024 shadow maps, big textures without their top mip level, a
+    // 96 MB geometry cache, frame rate following what the GPU sustains (60 / 30 / 20), and the thread placement
+    // for two fast cores (platform.cpp DualFastTuning).
+    static const std::vector<std::pair<const char*, const char*>> kSd675 = {
+        {"render_scale", "0.67"},    {"performance_mode", "1"}, {"lighter_post_fx", "1"},
+        {"shadow_quality", "2"},     {"texture_mip_skip", "1"}, {"geo_cache_mb", "96"},
+        {"fps", "auto"},             {"min_fps", "20"},         {"dual_fast_tuning", "1"},
+    };
+    static const std::vector<std::pair<const char*, const char*>> kNone;
+    return p == Profile::Sd675Adreno612 ? kSd675 : kNone;
+}
+
+}  // namespace dsr::device
