@@ -65,7 +65,9 @@ static void TestDeviceProfile() {
     CHECK(Detect("", "", "auto") == Profile::None);
     CHECK(Detect("SM6150", "", "auto") == Profile::Sd675Adreno612);   // GPU file unreadable: the SoC decides
     CHECK(Detect("SM6150", "Adreno618", "auto") == Profile::None);    // the GPU file is authoritative
-    CHECK(Detect("SM7150", "Adreno618", "auto") == Profile::None);    // Snapdragon 730: not this profile
+    CHECK(Detect("SM7150", "Adreno618", "auto") == Profile::None);    // Snapdragon 730 with a readable GPU file
+    CHECK(Detect("SM7150", "", "auto") == Profile::Sd675Adreno612);   // Galaxy A70: SM7150, GPU file unreadable
+    CHECK(Detect("QTI SM7150", "Adreno612v1", "auto") == Profile::Sd675Adreno612);  // the A70's real strings
     CHECK(Detect("SM8550", "Adreno740", "auto") == Profile::None);
     CHECK(Detect("", "Adreno6125", "auto") == Profile::None);          // 612 must not start a longer number
     CHECK(Detect("SM6150", "Adreno612", "off") == Profile::None);

@@ -23,7 +23,10 @@ Profile Detect(const std::string& soc_model, const std::string& gpu_model, const
             return Profile::Sd675Adreno612;
         return Profile::None;  // a different Adreno: the GPU file is authoritative
     }
-    if (gpu.empty() && soc == "sm6150") return Profile::Sd675Adreno612;
+    // GPU file unreadable. Samsung's Galaxy A70 (Snapdragon 675) reports ro.soc.model "SM7150" (the Snapdragon 730's
+    // id), other phones "SM6150": both. A Snapdragon 730 with an unreadable GPU file would get the preset too;
+    // device_profile = off in settings.txt turns it off.
+    if (gpu.empty() && (soc == "sm6150" || soc == "sm7150")) return Profile::Sd675Adreno612;
     return Profile::None;
 }
 

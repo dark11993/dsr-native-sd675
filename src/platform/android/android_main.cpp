@@ -87,7 +87,9 @@ std::string Prop(const char* name) {
 std::string ArmTranslator() {
     const std::string abi = Prop("ro.product.cpu.abi");
     std::string bridge = Prop("ro.dalvik.vm.native.bridge");
-    if (bridge == "0") bridge.clear();
+    // "0" = none. Zygisk (the root module loader of Magisk and its forks) registers itself as the native bridge on
+    // rooted phones: that is not a translator, and it is not an emulator (the maps check below still catches those).
+    if (bridge == "0" || bridge.find("zygisk") != std::string::npos) bridge.clear();
     std::string mapped;
     if (FILE* f = fopen("/proc/self/maps", "r")) {
         char line[512];

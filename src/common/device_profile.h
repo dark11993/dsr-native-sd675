@@ -10,7 +10,7 @@ namespace dsr::device {
 
 enum class Profile { None, Sd675Adreno612 };
 
-// soc_model: ro.soc.model ("SM6150" for the Snapdragon 675; empty on Android 11 and older).
+// soc_model: ro.soc.model ("SM6150" for the Snapdragon 675, "SM7150" on the Galaxy A70; empty on Android 11 and older).
 // gpu_model: /sys/class/kgsl/kgsl-3d0/gpu_model ("Adreno612"; empty when unreadable).
 // setting: settings.txt device_profile: "auto" (detect), "off" (never), "sd675" (force).
 // The GPU decides first (Adreno 612 is what the preset is tuned for, whichever driver, system or Turnip, runs it);
