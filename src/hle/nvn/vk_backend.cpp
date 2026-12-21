@@ -3604,12 +3604,15 @@ private:
     // Written on a background thread: fetching the cache data (megabytes) and writing the file took the render
     // thread tens of milliseconds, 10 s after new scenery came into view (a stutter).
     std::atomic<bool> cache_saving_{false};
+    // The cache was keyed on the build id, so every update threw the translated shaders away and the next start skipped
+    // its pipeline preload (831 skipped). Bump this when src/hle/nvn/shader/ changes what it produces.
+    static constexpr const char* kShaderCacheVersion = "tr-2026-12-a";
     void OpenShaderCache() {
         const std::string& dir = dsr::GetRuntime().config.cache_dir;
         static bool logged = false;
         if (dir.empty()) return;
         shader::ShaderDiskCache& c = shader::DiskCache();
-        const bool ok = c.Open(dir + "/shaders_spirv.bin", DSR_BUILD_ID, dsr::spv::g_safe_spirv ? 1u : 0u);
+        const bool ok = c.Open(dir + "/shaders_spirv.bin", kShaderCacheVersion, dsr::spv::g_safe_spirv ? 1u : 0u);
         if (!logged) {
             logged = true;
             if (!ok) LOGW(kTag, "shader disk cache: %s/shaders_spirv.bin cannot be opened: shaders translated each session",

@@ -13,7 +13,9 @@
 #include <set>
 #include <cerrno>
 #include <cstring>
+#include <functional>
 #include <mutex>
+#include <thread>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -295,6 +297,24 @@ int SyncPath(const std::string& path, bool dir) {
     close(fd);
     return r;
 }
+// fsync on the shared-storage folder took 3.7-8.2 s for a 384 KB save (autosave log, 2026-12-21) and held the game
+// thread (present blocked 1 s). The data is already in the kernel's page cache, so an app kill loses nothing; only a
+// power cut during the few seconds it takes could. The flushes run one at a time on a background thread.
+void RunFlushAsync(std::function<void()> job) {
+    static std::mutex serial;
+    std::thread([job = std::move(job)] {
+        std::lock_guard<std::mutex> lk(serial);
+        job();
+    }).detach();
+}
+void FlushFdAsync(int fd) {
+    const int d = dup(fd);
+    if (d < 0) { fsync(fd); return; }
+    RunFlushAsync([d] {
+        fsync(d);
+        close(d);
+    });
+}
 }  // namespace
 
 namespace {
@@ -361,11 +381,13 @@ HLE_FUNC(_ZN2nn2fs14CommitSaveDataEPKc, uint32_t, fs_CommitSaveData, (const char
         files.swap(g_dirty_files);
         dirs.swap(g_dirty_dirs);
     }
-    int err = 0;
-    for (const std::string& f : files) err = err ? err : SyncPath(f, false);
-    for (const std::string& d : dirs) err = err ? err : SyncPath(d, true);
-    static int logged = 0;
-    if (err && logged++ < 5) LOGW(kTag, "CommitSaveData: flushing the save failed: %s", strerror(err));
+    RunFlushAsync([files = std::move(files), dirs = std::move(dirs)] {
+        int err = 0;
+        for (const std::string& f : files) err = err ? err : SyncPath(f, false);
+        for (const std::string& d : dirs) err = err ? err : SyncPath(d, true);
+        static int logged = 0;
+        if (err && logged++ < 5) LOGW(kTag, "CommitSaveData: flushing the save failed: %s", strerror(err));
+    });
     return fs_timer_.Ret(kOk);
 }
 HLE_FUNC(_ZN2nn2fs12SetAllocatorEPFPvmEPFvS1_mE, void, fs_SetAllocator, (const void*, const void*)) {}
@@ -459,12 +481,12 @@ HLE_FUNC(_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE, uint32_
         }
         done += size_t(r);
     }
-    if (option && (*option & 1)) fsync(f->fd);  // WriteOptionFlag_Flush
+    if (option && (*option & 1)) FlushFdAsync(f->fd);  // WriteOptionFlag_Flush
     return fs_timer_.Ret(kOk);
 }
 HLE_FUNC(_ZN2nn2fs9FlushFileENS0_10FileHandleE, uint32_t, fs_FlushFile, (HostFile * f)) {
     FS_TIMED(kFsFlush, FS_CALLER, BaseName(f->path));
-    fsync(f->fd);
+    FlushFdAsync(f->fd);
     return fs_timer_.Ret(kOk);
 }
 HLE_FUNC(_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE, uint32_t, fs_GetFileSize, (int64_t * out, HostFile* f)) {
