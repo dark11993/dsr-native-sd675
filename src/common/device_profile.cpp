@@ -44,6 +44,7 @@ const std::vector<std::pair<const char*, const char*>>& Preset(Profile p) {
         {"geo_cache_mb", "96"},      {"fps", "auto"},           {"min_fps", "20"},
         {"dual_fast_tuning", "1"},   {"depth_discard", "0"},    {"split_submit", "1"},
         {"fsr_half", "0"},      {"fsr", "1"},             {"fsr_sharpness", "70"},
+        {"relaxed_fp", "1"},      {"prepass_small", "600"},
         {"skip_lowres_fx", "1"},  {"skip_prepass", "0"},
     };
     static const std::vector<std::pair<const char*, const char*>> kNone;

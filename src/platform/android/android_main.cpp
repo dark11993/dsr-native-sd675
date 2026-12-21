@@ -754,6 +754,8 @@ void SetProfileValue(dsr::RuntimeConfig* cfg, const std::string& key, const std:
     else if (key == "depth_discard") cfg->depth_discard = v != 0;
     else if (key == "fsr_half") cfg->fsr_half = v != 0;
     else if (key == "fsr") cfg->fsr = v != 0;
+    else if (key == "relaxed_fp") cfg->relaxed_fp = v != 0;
+    else if (key == "prepass_small") cfg->prepass_small = std::clamp(v, 0, 5000);
     else if (key == "fsr_sharpness") cfg->fsr_sharpness = std::clamp(v, 0, 100);
     else if (key == "skip_lowres_fx") cfg->skip_lowres_fx = v != 0;
     else if (key == "skip_prepass") cfg->skip_prepass = std::clamp(v, 0, 2);
@@ -775,7 +777,7 @@ void ApplyDeviceProfile(const std::string& path, dsr::RuntimeConfig* cfg, const 
             while (fgets(line, sizeof(line), rf)) text += line;
             fclose(rf);
         }
-        if (text.find("device_profile_applied = sd675v8") == std::string::npos &&
+        if (text.find("device_profile_applied = sd675v9") == std::string::npos &&
             text.find("device_profile_applied = sd675") != std::string::npos) {
             // v1 files also get v2's shadow change and v3's depth_discard / split_submit; v4: render scale 0.42, the
             // quarter-size effect buffers not drawn, depth pre-pass kept (skip_prepass 0: no gain on Adreno).
@@ -810,8 +812,12 @@ void ApplyDeviceProfile(const std::string& path, dsr::RuntimeConfig* cfg, const 
                 for (const auto& kv : {std::pair<const char*, const char*>{"fsr", "1"}, {"fsr_half", "0"},
                                        {"fsr_sharpness", "70"}})
                     if (SaveSetting(path, kv.first, kv.second)) SetProfileValue(cfg, kv.first, kv.second);
-            SaveSetting(path, "device_profile_applied", "sd675v8");
-            LOGI(kTag, "device profile: preset v8 applied");
+            // v9: relaxed_fp (mediump fragment arithmetic) and prepass_small 600 on, fsr_sharpness 70 written.
+            for (const auto& kv : {std::pair<const char*, const char*>{"relaxed_fp", "1"}, {"prepass_small", "600"},
+                                   {"fsr", "1"}, {"fsr_half", "0"}, {"fsr_sharpness", "70"}})
+                if (SaveSetting(path, kv.first, kv.second)) SetProfileValue(cfg, kv.first, kv.second);
+            SaveSetting(path, "device_profile_applied", "sd675v9");
+            LOGI(kTag, "device profile: preset v9 applied (relaxed_fp 1, prepass_small 600, fsr 1, fsr_half 0, fsr_sharpness 70)");
         }
         return;
     }
@@ -828,7 +834,7 @@ void ApplyDeviceProfile(const std::string& path, dsr::RuntimeConfig* cfg, const 
         SetProfileValue(cfg, key, value);
         set++;
     }
-    SaveSetting(path, "device_profile_applied", "sd675v8");
+    SaveSetting(path, "device_profile_applied", "sd675v9");
     LOGI(kTag, "device profile: %d settings set and written to %s (edit or delete them freely; they are not set "
          "again)", set, path.c_str());
 }
