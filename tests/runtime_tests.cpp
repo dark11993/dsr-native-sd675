@@ -35,6 +35,7 @@ static int g_failures = 0;
 #include "hle/nvn/parallel.h"
 #include "hle/nvn/bc_decode.h"
 #include "hle/nvn/tex_disk_cache.h"
+#include "common/device_profile.h"
 #include "runtime/cheat_vm.h"
 
 #define CHECK(cond)                                                              \
@@ -53,6 +54,24 @@ F Hle(const char* mangled) {
         exit(1);
     }
     return reinterpret_cast<F>(p);
+}
+
+// ---- device profiles -----------------------------------------------------------------------------
+static void TestDeviceProfile() {
+    using dsr::device::Detect;
+    using dsr::device::Profile;
+    CHECK(Detect("SM6150", "Adreno612", "auto") == Profile::Sd675Adreno612);
+    CHECK(Detect("", "Adreno (TM) 612", "auto") == Profile::Sd675Adreno612);
+    CHECK(Detect("", "", "auto") == Profile::None);
+    CHECK(Detect("SM6150", "", "auto") == Profile::Sd675Adreno612);   // GPU file unreadable: the SoC decides
+    CHECK(Detect("SM6150", "Adreno618", "auto") == Profile::None);    // the GPU file is authoritative
+    CHECK(Detect("SM7150", "Adreno618", "auto") == Profile::None);    // Snapdragon 730: not this profile
+    CHECK(Detect("SM8550", "Adreno740", "auto") == Profile::None);
+    CHECK(Detect("", "Adreno6125", "auto") == Profile::None);          // 612 must not start a longer number
+    CHECK(Detect("SM6150", "Adreno612", "off") == Profile::None);
+    CHECK(Detect("", "", "sd675") == Profile::Sd675Adreno612);
+    CHECK(!dsr::device::Preset(Profile::Sd675Adreno612).empty());
+    CHECK(dsr::device::Preset(Profile::None).empty());
 }
 
 // ---- loader ------------------------------------------------------------------------------------
@@ -1519,6 +1538,7 @@ static void TestMods() {
 
 int main() {
     struct T { const char* name; void (*fn)(); } tests[] = {
+        {"device_profile", TestDeviceProfile},
         {"lz4", TestLz4},
         {"shader_disk_cache", TestShaderDiskCache},
         {"sha256", TestSha256},
