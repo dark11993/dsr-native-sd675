@@ -9164,7 +9164,7 @@ private:
                 // priority, got almost no time there while the slow cores idled (Helio G80: pipelines took
                 // seconds).
                 // dual_fast_tuning (two fast cores): on the efficiency cores, off the cores of the frame's threads.
-                if (!(dsr::platform::DualFastTuning() && dsr::platform::UseSlowCores())) dsr::platform::UseAllCores();
+                dsr::platform::UseAllCores();  // A76s too: on the A55s a 163-pipeline wave took 22 s of thread time (draws waited)
                 // Below the render threads: new pipelines are built in the background and must not take CPU
                 // time from the frame being drawn (camera turns into new scenery stuttered).
                 setpriority(PRIO_PROCESS, 0, 8);

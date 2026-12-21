@@ -759,7 +759,18 @@ void SetProfileValue(dsr::RuntimeConfig* cfg, const std::string& key, const std:
 }
 void ApplyDeviceProfile(const std::string& path, dsr::RuntimeConfig* cfg, const std::set<std::string>& named,
                         const std::string& setting, const std::string& fps_value) {
-    if (named.count("device_profile_applied")) return;
+    if (named.count("device_profile_applied")) {
+        // Preset v2 (shadow map pass dropped: 4-18 ms of a 45-65 ms frame on the Adreno 612): once, for files that carry
+        // the v1 marker. Delete the shadow_quality line's value or set it back to 1 to get shadows again.
+        const std::string text = ReadSmallFile(path);
+        if (text.find("device_profile_applied = sd675\n") != std::string::npos &&
+            text.find("device_profile_applied = sd675v2") == std::string::npos) {
+            if (SaveSetting(path, "shadow_quality", "0")) SetProfileValue(cfg, "shadow_quality", "0");
+            SaveSetting(path, "device_profile_applied", "sd675v2");
+            LOGI(kTag, "device profile: preset v2 applied (shadow_quality 0)");
+        }
+        return;
+    }
     const std::string soc = Prop("ro.soc.model"), gpu = ReadSmallFile("/sys/class/kgsl/kgsl-3d0/gpu_model");
     const dsr::device::Profile profile = dsr::device::Detect(soc, gpu, setting);
     LOGI(kTag, "device profile: %s (device_profile = %s; soc '%s', gpu '%s')", dsr::device::Name(profile),
@@ -773,7 +784,7 @@ void ApplyDeviceProfile(const std::string& path, dsr::RuntimeConfig* cfg, const 
         SetProfileValue(cfg, key, value);
         set++;
     }
-    SaveSetting(path, "device_profile_applied", "sd675");
+    SaveSetting(path, "device_profile_applied", "sd675v2");
     LOGI(kTag, "device profile: %d settings set and written to %s (edit or delete them freely; they are not set "
          "again)", set, path.c_str());
 }

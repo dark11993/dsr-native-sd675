@@ -882,13 +882,16 @@ void DynamicStep(double work_ms) {
         return;
     }
     if (idx > 0 && s.hold == 0) {
-        s.under = s.slow * 1.15 < 1000.0 / rates[idx - 1] ? s.under + 1 : 0;
+        // Headroom on both the CPU side and the GPU's own time: probes that failed with the GPU at 26 ms against a
+        // 33 ms period each cost a 1-1.5 s stutter.
+        const double up_period = 1000.0 / rates[idx - 1];
+        s.under = s.slow * 1.3 < up_period && gpu * 1.35 < up_period ? s.under + 1 : 0;
         if (s.under >= 240) {
             LOGI("hooks", "fps auto: %d -> %d fps (frame cost %.1f ms, GPU %.1f ms)", cap, rates[idx - 1], s.slow, gpu);
             g_cap_fps.store(rates[idx - 1], std::memory_order_relaxed);
             s.under = 0;
             s.last_up = s.frame;
-            s.hold = 300;
+            s.hold = 600;
         }
     } else {
         s.under = 0;

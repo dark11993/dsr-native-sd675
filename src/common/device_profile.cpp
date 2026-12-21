@@ -34,13 +34,13 @@ const char* Name(Profile p) { return p == Profile::Sd675Adreno612 ? "Snapdragon 
 
 const std::vector<std::pair<const char*, const char*>>& Preset(Profile p) {
     // 396 lines (render_scale 0.55 of 720: the game's size comes out at 704x400), the engine's own low-quality
-    // switches, no bloom / AO / DoF / motion blur / light shafts, 512 shadow maps, no anisotropic filtering, big
+    // switches, no bloom / AO / DoF / motion blur / light shafts, no shadow map pass (the vertex-bound 512 map still cost 4-18 ms), no anisotropic filtering, big
     // textures without their top mip level, a 96 MB geometry cache, and the thread placement for two fast cores
     // (platform.cpp DualFastTuning). fps stays auto (60 / 30 / 20): a fixed 30 on a GPU that renders 15-28 fps shows
     // frames for two, three or four refreshes in an uneven mix (judder); auto moves between rates with even spacing.
     static const std::vector<std::pair<const char*, const char*>> kSd675 = {
         {"render_scale", "0.55"},    {"performance_mode", "1"}, {"lighter_post_fx", "1"},
-        {"shadow_quality", "1"},     {"anisotropy", "0"},       {"texture_mip_skip", "1"},
+        {"shadow_quality", "0"},     {"anisotropy", "0"},       {"texture_mip_skip", "1"},
         {"geo_cache_mb", "96"},      {"fps", "auto"},           {"min_fps", "20"},
         {"dual_fast_tuning", "1"},
     };
