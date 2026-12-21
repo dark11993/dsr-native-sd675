@@ -762,7 +762,12 @@ void ApplyDeviceProfile(const std::string& path, dsr::RuntimeConfig* cfg, const 
     if (named.count("device_profile_applied")) {
         // Preset v2 (shadow map pass dropped: 4-18 ms of a 45-65 ms frame on the Adreno 612): once, for files that carry
         // the v1 marker. Delete the shadow_quality line's value or set it back to 1 to get shadows again.
-        const std::string text = ReadSmallFile(path);
+        std::string text;
+        if (FILE* rf = fopen(path.c_str(), "r")) {
+            char line[1024];
+            while (fgets(line, sizeof(line), rf)) text += line;
+            fclose(rf);
+        }
         if (text.find("device_profile_applied = sd675\n") != std::string::npos &&
             text.find("device_profile_applied = sd675v2") == std::string::npos) {
             if (SaveSetting(path, "shadow_quality", "0")) SetProfileValue(cfg, "shadow_quality", "0");
