@@ -39,11 +39,13 @@
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 #include <thread>
 #include <chrono>
 
 #include "common/crash.h"
+#include "common/device_profile.h"
 #include "common/log.h"
 #include "common/platform.h"
 #include "common/profiler.h"
@@ -705,6 +707,57 @@ bool SaveSetting(const std::string& path, const std::string& key, const std::str
     return ok;
 }
 
+// Device profiles (common/device_profile.h). On a known weak device (the Snapdragon 675 / Adreno 612) the settings
+// settings.txt does not name are set to the profile's preset, once: they are written to settings.txt too, so the
+// menu shows what is in effect and every value stays editable, and device_profile_applied marks it done.
+// device_profile = off in settings.txt turns it off; sd675 forces it. `named`: the keys the file has.
+// `fps` is also taken when it is the generated default (60: the first start wrote it before any profile existed).
+std::string ReadSmallFile(const char* path) {
+    char buf[96] = "";
+    if (FILE* f = fopen(path, "r")) {
+        if (!fgets(buf, sizeof(buf), f)) buf[0] = 0;
+        fclose(f);
+    }
+    buf[strcspn(buf, "\r\n")] = 0;
+    return buf;
+}
+void SetProfileValue(dsr::RuntimeConfig* cfg, const std::string& key, const std::string& value) {
+    const int v = atoi(value.c_str());
+    if (key == "render_scale") cfg->render_scale = std::clamp(float(atof(value.c_str())), 0.4f, 1.0f);
+    else if (key == "performance_mode") cfg->performance_mode = v != 0;
+    else if (key == "lighter_post_fx") cfg->lighter_post_fx = v != 0;
+    else if (key == "shadow_quality") cfg->shadow_quality = std::clamp(v, 0, 3);
+    else if (key == "texture_mip_skip") cfg->texture_mip_skip = std::clamp(v, 0, 1);
+    else if (key == "geo_cache_mb") cfg->geo_cache_mb = std::clamp(v, 32, 512);
+    else if (key == "min_fps") cfg->min_fps = std::clamp(v, 15, 30);
+    else if (key == "dual_fast_tuning") cfg->dual_fast_tuning = v != 0;
+    else if (key == "fps" && value == "auto") {
+        cfg->dynamic_fps = true;
+        cfg->unlocked_fps = false;
+        cfg->target_fps = 60;
+    }
+}
+void ApplyDeviceProfile(const std::string& path, dsr::RuntimeConfig* cfg, const std::set<std::string>& named,
+                        const std::string& setting, const std::string& fps_value) {
+    if (named.count("device_profile_applied")) return;
+    const std::string soc = Prop("ro.soc.model"), gpu = ReadSmallFile("/sys/class/kgsl/kgsl-3d0/gpu_model");
+    const dsr::device::Profile profile = dsr::device::Detect(soc, gpu, setting);
+    LOGI(kTag, "device profile: %s (device_profile = %s; soc '%s', gpu '%s')", dsr::device::Name(profile),
+         setting.c_str(), soc.c_str(), gpu.c_str());
+    if (profile == dsr::device::Profile::None) return;
+    int set = 0;
+    for (const auto& [key, value] : dsr::device::Preset(profile)) {
+        const bool generated_fps = !strcmp(key, "fps") && fps_value == "60";
+        if (named.count(key) && !generated_fps) continue;
+        if (!SaveSetting(path, key, value)) continue;
+        SetProfileValue(cfg, key, value);
+        set++;
+    }
+    SaveSetting(path, "device_profile_applied", "sd675");
+    LOGI(kTag, "device profile: %d settings set and written to %s (edit or delete them freely; they are not set "
+         "again)", set, path.c_str());
+}
+
 // settings.txt beside the game folder: "key = value" lines, '#' comments. Written with defaults if missing.
 void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
     FILE* f = fopen(path.c_str(), "r");
@@ -769,6 +822,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                     cfg->gamma, cfg->exposure);
             fclose(w);
             LOGI(kTag, "settings: wrote defaults to %s", path.c_str());
+            ApplyDeviceProfile(path, cfg, {}, "auto", "60");
         } else {
             LOGW(kTag, "settings: cannot create %s (%s): using defaults", path.c_str(), strerror(errno));
         }
@@ -776,12 +830,17 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
         bool have_present_mode = false, have_face_buttons = false, have_gpu_driver = false, have_bc_enabler = false;
         bool have_touch = false, have_aspect = false, have_pvr_safe = false, have_depth_discard = false;
         bool have_perf_hints = false;
+        std::set<std::string> named;                  // the keys the file has (ApplyDeviceProfile)
+        std::string device_profile = "auto", fps_value;
         int settings_version = 1;
         char line[256];
         while (fgets(line, sizeof(line), f)) {
             char key[64], value[64];
             if (line[0] == '#' || sscanf(line, " %63[a-z_0-9] = %63s", key, value) != 2) continue;
             const int v = atoi(value);
+            named.insert(key);
+            if (!strcmp(key, "device_profile")) device_profile = value;
+            if (!strcmp(key, "fps")) fps_value = value;
             if (!strcmp(key, "fps")) {  // e.g. 45: a steady cap below 60; auto: dynamic (60 / 30 / 20)
                 cfg->dynamic_fps = !strcmp(value, "auto");
                 cfg->unlocked_fps = !strcmp(value, "unlocked");
@@ -796,6 +855,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "fast_cores")) cfg->fast_cores = v != 0;
             else if (!strcmp(key, "cpu_scaling")) cfg->cpu_scaling = std::clamp(v, 0, 2);
             else if (!strcmp(key, "fast_core_limit")) cfg->fast_core_limit = std::clamp(v, 0, 16);
+            else if (!strcmp(key, "dual_fast_tuning")) cfg->dual_fast_tuning = v != 0;
             else if (!strcmp(key, "touch_gpu")) g_touch_gpu_setting = cfg->touch_gpu = v != 0;
             else if (!strcmp(key, "gpu_compression")) cfg->gpu_compression = v != 0;
             else if (!strcmp(key, "audio_smooth")) cfg->audio_smooth = v != 0;
@@ -971,6 +1031,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             if (have_depth_discard) SaveSetting(path, "depth_discard", "0");
             SaveSetting(path, "settings_version", "4");
         }
+        ApplyDeviceProfile(path, cfg, named, device_profile, fps_value);
         // Settings added since the file was written are appended with their defaults, so they can be found.
         if (!have_present_mode)
             if (FILE* w = fopen(path.c_str(), "a")) {
