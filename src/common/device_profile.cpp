@@ -42,7 +42,7 @@ const std::vector<std::pair<const char*, const char*>>& Preset(Profile p) {
         {"render_scale", "0.42"},    {"performance_mode", "1"}, {"lighter_post_fx", "1"},
         {"shadow_quality", "0"},     {"anisotropy", "0"},       {"texture_mip_skip", "1"},
         {"geo_cache_mb", "96"},      {"fps", "auto"},           {"min_fps", "20"},
-        {"dual_fast_tuning", "1"},   {"depth_discard", "1"},    {"split_submit", "0"},
+        {"dual_fast_tuning", "1"},   {"depth_discard", "0"},    {"split_submit", "0"},
         {"skip_lowres_fx", "1"},  {"skip_prepass", "0"},
     };
     static const std::vector<std::pair<const char*, const char*>> kNone;

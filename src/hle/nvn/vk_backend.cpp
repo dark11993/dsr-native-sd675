@@ -1082,6 +1082,7 @@ public:
         ResetTransient();
         list_counter_++;
         main_w_prev_ = main_w_cur_;
+        main_fmt_prev_ = main_fmt_cur_;
         main_w_cur_ = 0;
         // Each submitted list starts with no sampler pool until it binds one (its recording re-binds the pool its
         // command buffer had bound): sampler ids then resolve as before pools were tracked. Lists it calls
@@ -7369,7 +7370,8 @@ private:
     }
     bool no_bloom_ = false;
     uint64_t bloom_skipped_ = 0, lowres_fx_skipped_ = 0;
-    uint32_t main_w_cur_ = 0, main_w_prev_ = 0;  // widest colour+depth target of this / the last list (skip_lowres_fx)
+    uint32_t main_w_cur_ = 0, main_w_prev_ = 0;
+    int main_fmt_cur_ = -1, main_fmt_prev_ = -1;  // widest colour+depth target of this / the last list (skip_lowres_fx)
     // A colour target the game would have drawn into, cleared to transparent black instead (a pending clear done at
     // the next pass boundary: no pass of its own).
     void BlackOut(Image& img, int layer, int level) {
@@ -7625,15 +7627,25 @@ private:
                 return;
             }
         }
-        // skip_lowres_fx: draws into the quarter-size effect buffers (colour + the game's downsampled depth, tested
-        // but not written) are not drawn; "quarter" = at most a third of the widest target of the last list.
+        // skip_lowres_fx: every draw into the quarter-size effect buffers (colour in the scene's colour format + a depth
+        // buffer, at most a third as wide as the widest such target of the last list) is not drawn. fbbd083 also asked
+        // for fragdepth_written / depth test without writes and missed 36-65 draws a frame in a boss fight (136x76),
+        // so the target alone decides now. Targets without depth (the 89x50 blur chain) and other formats (16x16,
+        // 64x64 fmt 10) are not touched.
         if (st_.num_rt > 0 && depth_peek && HasDepth(depth_peek->nvn_format)) {
-            if (depth_peek->width > main_w_cur_) main_w_cur_ = depth_peek->width;
-            if (dsr::GetRuntime().config.skip_lowres_fx && depth_peek->fragdepth_written && st_.depth.depth_test &&
-                !st_.depth.depth_write && st_.program[1] && main_w_prev_ >= 384 && depth_peek->width * 3 <= main_w_prev_) {
-                if (lowres_fx_skipped_++ == 0) LOGI(kTag, "skip_lowres_fx: draws into the %ux%u effect buffer not drawn",
-                                                    depth_peek->width, depth_peek->height);
-                return;
+            const Image* c0 = GetImage(st_.rts[0], false);
+            if (c0 && !IsDepthFormat(c0->nvn_format)) {
+                if (depth_peek->width > main_w_cur_) {
+                    main_w_cur_ = depth_peek->width;
+                    main_fmt_cur_ = c0->nvn_format;
+                }
+                if (dsr::GetRuntime().config.skip_lowres_fx && main_w_prev_ >= 384 && c0->nvn_format == main_fmt_prev_ &&
+                    depth_peek->width >= 64 && depth_peek->width * 3 <= main_w_prev_ && st_.program[1]) {
+                    if (lowres_fx_skipped_++ == 0)
+                        LOGI(kTag, "skip_lowres_fx: draws into the %ux%u effect buffer not drawn", depth_peek->width,
+                             depth_peek->height);
+                    return;
+                }
             }
         }
         // lighter_post_fx: no bloom. The bloom chain (frame captures: bright pass, blurs at 1/4 and 1/8 size and the
