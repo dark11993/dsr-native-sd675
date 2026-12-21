@@ -33,14 +33,16 @@ Profile Detect(const std::string& soc_model, const std::string& gpu_model, const
 const char* Name(Profile p) { return p == Profile::Sd675Adreno612 ? "Snapdragon 675 / Adreno 612" : "none"; }
 
 const std::vector<std::pair<const char*, const char*>>& Preset(Profile p) {
-    // 480p (0.67 of 720 lines: the game's size comes out at 856x480), the engine's own low-quality switches, no
-    // bloom / AO / DoF / motion blur / light shafts, 1024 shadow maps, big textures without their top mip level, a
-    // 96 MB geometry cache, frame rate following what the GPU sustains (60 / 30 / 20), and the thread placement
-    // for two fast cores (platform.cpp DualFastTuning).
+    // 396 lines (render_scale 0.55 of 720: the game's size comes out at 704x400), the engine's own low-quality
+    // switches, no bloom / AO / DoF / motion blur / light shafts, 512 shadow maps, no anisotropic filtering, big
+    // textures without their top mip level, a 96 MB geometry cache, and the thread placement for two fast cores
+    // (platform.cpp DualFastTuning). fps stays auto (60 / 30 / 20): a fixed 30 on a GPU that renders 15-28 fps shows
+    // frames for two, three or four refreshes in an uneven mix (judder); auto moves between rates with even spacing.
     static const std::vector<std::pair<const char*, const char*>> kSd675 = {
-        {"render_scale", "0.67"},    {"performance_mode", "1"}, {"lighter_post_fx", "1"},
-        {"shadow_quality", "2"},     {"texture_mip_skip", "1"}, {"geo_cache_mb", "96"},
-        {"fps", "auto"},             {"min_fps", "20"},         {"dual_fast_tuning", "1"},
+        {"render_scale", "0.55"},    {"performance_mode", "1"}, {"lighter_post_fx", "1"},
+        {"shadow_quality", "1"},     {"anisotropy", "0"},       {"texture_mip_skip", "1"},
+        {"geo_cache_mb", "96"},      {"fps", "auto"},           {"min_fps", "20"},
+        {"dual_fast_tuning", "1"},
     };
     static const std::vector<std::pair<const char*, const char*>> kNone;
     return p == Profile::Sd675Adreno612 ? kSd675 : kNone;

@@ -827,6 +827,12 @@ int MinFps() { return std::clamp(GetRuntime().config.min_fps, 15, 30); }
 struct DynamicFps {
     double fast = 0, slow = 0;  // smoothed cost of a frame in ms (fast: ~7 frames, slow: ~90 frames)
     int over = 0, under = 0, hold = 0;
+    // Probing a higher rate that does not fit costs a few judder frames each time (frames at the higher rate's
+    // period that take longer), and a scene whose cost sits between two rates did it every ~45 s: smooth, then
+    // choppy for a moment, then smooth again. A probe that fails soon after it began doubles the wait before the
+    // next (up to 8x: ~6 minutes at 20 fps); one that holds, or a long enough stay, resets it.
+    int64_t frame = 0, last_up = 0;
+    int fails = 0;
 };
 DynamicFps g_dyn;
 
@@ -860,6 +866,7 @@ void DynamicStep(double work_ms) {
     if (s.fast == 0) s.fast = s.slow = cost;
     s.fast += 0.15 * (cost - s.fast);
     s.slow += (1.0 / 90.0) * (cost - s.slow);
+    s.frame++;
     if (s.hold > 0) s.hold--;
     s.over = s.fast > period * 0.98 ? s.over + 1 : 0;
     if (s.over >= 10 && idx + 1 < n) {
@@ -869,7 +876,9 @@ void DynamicStep(double work_ms) {
         g_cap_fps.store(rates[next], std::memory_order_relaxed);
         s.over = s.under = 0;
         s.slow = s.fast;
-        s.hold = 900;  // ~30-45 s before trying a higher rate again
+        // Dropped soon after stepping up (within ~900 frames): the probe failed, wait longer before the next.
+        s.fails = s.last_up != 0 && s.frame - s.last_up < 900 ? std::min(s.fails + 1, 3) : 0;
+        s.hold = 900 << s.fails;  // ~30-45 s before trying a higher rate again (x2 per failed probe in a row)
         return;
     }
     if (idx > 0 && s.hold == 0) {
@@ -878,6 +887,7 @@ void DynamicStep(double work_ms) {
             LOGI("hooks", "fps auto: %d -> %d fps (frame cost %.1f ms, GPU %.1f ms)", cap, rates[idx - 1], s.slow, gpu);
             g_cap_fps.store(rates[idx - 1], std::memory_order_relaxed);
             s.under = 0;
+            s.last_up = s.frame;
             s.hold = 300;
         }
     } else {

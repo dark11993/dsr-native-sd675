@@ -511,6 +511,21 @@ void SetupLogFile(android_app* app) {
     g_log_dir.clear();
     std::vector<std::string> failures;
     std::string why;
+    // A plain file first (the app asks for "All files access"): a MediaStore file keeps the size it had when it was
+    // first scanned, so a file manager or picker showed (and copied) only the first lines of a run that was killed
+    // (a log that ended seconds after the start, an empty logcat file). Without the access this fails: MediaStore.
+    {
+        const std::string dir = std::string(kDownloadsDir) + "/logs";
+        MakeDirs(dir);
+        if (dsr::OpenLogFile((dir + "/" + name).c_str())) {
+            g_log_dir = dir;
+            g_log_time = t;
+            g_log_via_media_store = false;
+            LOGI(kTag, "log file: %s/%s", dir.c_str(), name);
+            return;
+        }
+        failures.push_back("plain Download/DSRNative/logs: " + std::string(strerror(errno)));
+    }
     int fd = CreateDownloadViaMediaStore(app, name, &why);
     if (fd >= 0) {
         dsr::SetLogFileFd(fd);
@@ -548,6 +563,16 @@ void OpenPendingLog(android_app* app, const std::string& base) {
     if (g_log_pending_name.empty()) return;
     const std::string name = g_log_pending_name;
     g_log_pending_name.clear();
+    // A plain file first, also in Download/DSRNative (see SetupLogFile: MediaStore files show a stale size).
+    const std::string dir = base + "/logs";
+    MakeDirs(dir);
+    if (dsr::OpenLogFile((dir + "/" + name).c_str())) {
+        g_log_dir = dir;
+        g_log_via_media_store = false;
+        LOGI(kTag, "log file: %s/%s", dir.c_str(), name.c_str());
+        return;
+    }
+    const int plain_errno = errno;
     if (base == kDownloadsDir) {
         std::string why;
         const int fd = CreateDownloadViaMediaStore(app, name.c_str(), &why);
@@ -560,16 +585,8 @@ void OpenPendingLog(android_app* app, const std::string& base) {
         }
         LOGW(kTag, "log file not created through MediaStore: %s", why.c_str());
     }
-    const std::string dir = base + "/logs";
-    MakeDirs(dir);
-    if (dsr::OpenLogFile((dir + "/" + name).c_str())) {
-        g_log_dir = dir;
-        g_log_via_media_store = false;
-        LOGI(kTag, "log file: %s/%s", dir.c_str(), name.c_str());
-    } else {
-        LOGW(kTag, "could not create the log file %s/%s: %s (logcat only)", dir.c_str(), name.c_str(), strerror(errno));
-        dsr::SetLogFileFd(-1);  // the kept lines are dropped
-    }
+    LOGW(kTag, "could not create the log file %s/%s: %s (logcat only)", dir.c_str(), name.c_str(), strerror(plain_errno));
+    dsr::SetLogFileFd(-1);  // the kept lines are dropped
 }
 
 void LogDeviceInfo() {
@@ -730,6 +747,7 @@ void SetProfileValue(dsr::RuntimeConfig* cfg, const std::string& key, const std:
     else if (key == "lighter_post_fx") cfg->lighter_post_fx = v != 0;
     else if (key == "shadow_quality") cfg->shadow_quality = std::clamp(v, 0, 3);
     else if (key == "texture_mip_skip") cfg->texture_mip_skip = std::clamp(v, 0, 1);
+    else if (key == "anisotropy") cfg->anisotropy = v < 0 ? -1 : std::min(v, 16);
     else if (key == "geo_cache_mb") cfg->geo_cache_mb = std::clamp(v, 32, 512);
     else if (key == "min_fps") cfg->min_fps = std::clamp(v, 15, 30);
     else if (key == "dual_fast_tuning") cfg->dual_fast_tuning = v != 0;
