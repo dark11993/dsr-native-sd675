@@ -766,7 +766,9 @@ private:
         if (dsr::GetRuntime().config.pin_render_thread)
             PinToFastestCores();
         else
-            dsr::platform::PreferFastCores("render thread");  // it ran on the efficiency cores on Snapdragon 845
+            // It ran on the efficiency cores on Snapdragon 845. With two fast cores it is pinned like the game's main
+            // thread (essential), else the scheduler places it (a pin here and on every other thread crowded two cores).
+            dsr::platform::PreferFastCores("render thread", dsr::platform::DualFastTuning());
         dsr::platform::PerfHintThread("render thread");
         for (;;) {
             std::function<void()> task;

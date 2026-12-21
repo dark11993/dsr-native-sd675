@@ -5410,6 +5410,8 @@ private:
             // How long to wait awake for the next batch before sleeping: adapts to how often that wait pays off.
             // A fixed 250 us wait caught few batches (they come every ~0.8 ms on average, an AYN Thor log: 12600
             // batches per 10 s) and took ~1.5 s of CPU per 10 s, a third of it reading the clock.
+            // dual_fast_tuning: a shorter busy-wait (it would otherwise burn up to 200 us of a fast core per batch).
+            const int spin_cap = dsr::platform::DualFastTuning() ? 80 : 200;
             int spin_us = 60, misses = 0;
             for (;;) {
                 if (rec_queued_.load(std::memory_order_acquire) == 0) {
@@ -5425,7 +5427,7 @@ private:
                     }
                     if (caught) {
                         misses = 0;
-                        spin_us = std::min(spin_us + 20, 200);
+                        spin_us = std::min(spin_us + 20, spin_cap);
                     } else if (++misses >= 4) {
                         misses = 0;
                         spin_us = std::max(spin_us / 2, 15);
@@ -9161,7 +9163,8 @@ private:
                 // Every CPU: created by a thread kept on the fast cores, they inherited its pin and, at low
                 // priority, got almost no time there while the slow cores idled (Helio G80: pipelines took
                 // seconds).
-                dsr::platform::UseAllCores();
+                // dual_fast_tuning (two fast cores): on the efficiency cores, off the cores of the frame's threads.
+                if (!(dsr::platform::DualFastTuning() && dsr::platform::UseSlowCores())) dsr::platform::UseAllCores();
                 // Below the render threads: new pipelines are built in the background and must not take CPU
                 // time from the frame being drawn (camera turns into new scenery stuttered).
                 setpriority(PRIO_PROCESS, 0, 8);
