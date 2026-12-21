@@ -19,6 +19,9 @@ using Id = uint32_t;
 // pvr_safe (settings.txt): plainer SPIR-V for drivers that crash compiling some legal constructs (PowerVR): no
 // debug names, no Invariant decoration, function variables zeroed by stores instead of initializers.
 inline bool g_safe_spirv = false;
+// relaxed_fp (settings.txt, experimental): fragment shaders' float add / sub / mul / dot / min / max / clamp / mix / fma
+// results are RelaxedPrecision (mediump: Adreno runs them in half precision).
+inline bool g_relaxed_fp = false;
 
 class Builder {
 public:
@@ -172,12 +175,19 @@ public:
                             op == SpvOpVectorTimesScalar || op == SpvOpDot))
             Decorate(id, SpvDecorationNoContraction, {});
     }
+    bool relaxed_float = false;
+    void MaybeRelaxed(SpvOp op, Id id) {
+        if (relaxed_float && (op == SpvOpFMul || op == SpvOpFAdd || op == SpvOpFSub || op == SpvOpFNegate ||
+                              op == SpvOpVectorTimesScalar || op == SpvOpDot))
+            Decorate(id, SpvDecorationRelaxedPrecision, {});
+    }
     Id OpResult(SpvOp op, Id type, std::initializer_list<uint32_t> args) {
         Id id = NewId();
         std::vector<uint32_t> w = {type, id};
         w.insert(w.end(), args.begin(), args.end());
         Emit(body_, op, w);
         MaybeExact(op, id);
+        MaybeRelaxed(op, id);
         return id;
     }
     Id OpResult(SpvOp op, Id type, const std::vector<uint32_t>& args) {
@@ -186,6 +196,7 @@ public:
         w.insert(w.end(), args.begin(), args.end());
         Emit(body_, op, w);
         MaybeExact(op, id);
+        MaybeRelaxed(op, id);
         return id;
     }
     Id Glsl(Id type, GLSLstd450Shim op, std::initializer_list<Id> args) {
@@ -193,6 +204,9 @@ public:
         std::vector<uint32_t> w = {type, id, ImportGlsl(), uint32_t(op)};
         w.insert(w.end(), args.begin(), args.end());
         Emit(body_, SpvOpExtInst, w);
+        if (relaxed_float && (op == kFAbs || op == kFMin || op == kFMax || op == kFClamp || op == kFMix || op == kFma ||
+                              op == kFloor || op == kFract))
+            Decorate(id, SpvDecorationRelaxedPrecision, {});
         return id;
     }
 

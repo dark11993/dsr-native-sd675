@@ -13,7 +13,7 @@
 #include <set>
 #include <cerrno>
 #include <cstring>
-#include <functional>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <string>
@@ -297,23 +297,45 @@ int SyncPath(const std::string& path, bool dir) {
     close(fd);
     return r;
 }
-// fsync on the shared-storage folder took 3.7-8.2 s for a 384 KB save (autosave log, 2026-12-21) and held the game
-// thread (present blocked 1 s). The data is already in the kernel's page cache, so an app kill loses nothing; only a
-// power cut during the few seconds it takes could. The flushes run one at a time on a background thread.
-void RunFlushAsync(std::function<void()> job) {
-    static std::mutex serial;
-    std::thread([job = std::move(job)] {
-        std::lock_guard<std::mutex> lk(serial);
-        job();
-    }).detach();
+// fsync on the shared-storage folder took 3.7-15.8 s for a 384 KB save (autosave logs, 2026-12-21/22) and held the game
+// thread (present blocked up to 1.4 s); one flush per save call also piled up behind each other and made the game's
+// own writes wait. The data is already in the kernel's page cache, so an app kill loses nothing; only a power cut
+// during the few seconds it takes could. One background thread flushes whatever the game wrote since its last run,
+// at most once every 2 s: a burst of save calls becomes one flush.
+std::mutex g_flush_mutex;
+std::condition_variable g_flush_cv;
+bool g_flush_requested = false, g_flush_started = false;
+void FlushDirtyNow() {
+    std::set<std::string> files, dirs;
+    {
+        std::lock_guard<std::mutex> lk(g_dirty_mutex);
+        files.swap(g_dirty_files);
+        dirs.swap(g_dirty_dirs);
+    }
+    int err = 0;
+    for (const std::string& f : files) err = err ? err : SyncPath(f, false);
+    for (const std::string& d : dirs) err = err ? err : SyncPath(d, true);
+    static int logged = 0;
+    if (err && logged++ < 5) LOGW(kTag, "save flush failed: %s", strerror(err));
 }
-void FlushFdAsync(int fd) {
-    const int d = dup(fd);
-    if (d < 0) { fsync(fd); return; }
-    RunFlushAsync([d] {
-        fsync(d);
-        close(d);
-    });
+void RequestFlush() {
+    std::unique_lock<std::mutex> lk(g_flush_mutex);
+    g_flush_requested = true;
+    if (!g_flush_started) {
+        g_flush_started = true;
+        std::thread([] {
+            for (;;) {
+                {
+                    std::unique_lock<std::mutex> l(g_flush_mutex);
+                    g_flush_cv.wait(l, [] { return g_flush_requested; });
+                    g_flush_requested = false;
+                }
+                FlushDirtyNow();
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+            }
+        }).detach();
+    }
+    g_flush_cv.notify_one();
 }
 }  // namespace
 
@@ -375,19 +397,7 @@ HLE_FUNC(_ZN2nn2fs14CommitSaveDataEPKc, uint32_t, fs_CommitSaveData, (const char
     FS_TIMED(kFsCommit, FS_CALLER);
     NoteRecent("save commit", "save:");
     g_commits.fetch_add(1, std::memory_order_relaxed);
-    std::set<std::string> files, dirs;
-    {
-        std::lock_guard<std::mutex> lk(g_dirty_mutex);
-        files.swap(g_dirty_files);
-        dirs.swap(g_dirty_dirs);
-    }
-    RunFlushAsync([files = std::move(files), dirs = std::move(dirs)] {
-        int err = 0;
-        for (const std::string& f : files) err = err ? err : SyncPath(f, false);
-        for (const std::string& d : dirs) err = err ? err : SyncPath(d, true);
-        static int logged = 0;
-        if (err && logged++ < 5) LOGW(kTag, "CommitSaveData: flushing the save failed: %s", strerror(err));
-    });
+    RequestFlush();
     return fs_timer_.Ret(kOk);
 }
 HLE_FUNC(_ZN2nn2fs12SetAllocatorEPFPvmEPFvS1_mE, void, fs_SetAllocator, (const void*, const void*)) {}
@@ -481,12 +491,13 @@ HLE_FUNC(_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE, uint32_
         }
         done += size_t(r);
     }
-    if (option && (*option & 1)) FlushFdAsync(f->fd);  // WriteOptionFlag_Flush
+    if (option && (*option & 1)) { MarkDirtyFile(f->path); RequestFlush(); }  // WriteOptionFlag_Flush
     return fs_timer_.Ret(kOk);
 }
 HLE_FUNC(_ZN2nn2fs9FlushFileENS0_10FileHandleE, uint32_t, fs_FlushFile, (HostFile * f)) {
     FS_TIMED(kFsFlush, FS_CALLER, BaseName(f->path));
-    FlushFdAsync(f->fd);
+    MarkDirtyFile(f->path);
+    RequestFlush();
     return fs_timer_.Ret(kOk);
 }
 HLE_FUNC(_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE, uint32_t, fs_GetFileSize, (int64_t * out, HostFile* f)) {

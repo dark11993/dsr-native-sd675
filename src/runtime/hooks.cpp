@@ -1396,8 +1396,8 @@ void InstallGameHooks() {
             ar_ok = false;
         }
         const float scale = std::clamp(rt.config.render_scale, 0.3f, 1.0f);
-        const int height = std::clamp(int(std::lround(720.0f * scale / 8.0f)) * 8, 288, 720);
-        const int width = std::clamp(int(std::lround(float(height) * ar / 8.0f)) * 8, 320, 1920);
+        const int height = std::clamp(int(std::lround(720.0f * scale / 8.0f)) * 8, 216, 720);
+        const int width = std::clamp(int(std::lround(float(height) * ar / 8.0f)) * 8, 256, 1920);
         if (width != 1280 || height != 720) {
             std::string err;
             auto mov = [](int rd, int v) { return 0x52800000u | (uint32_t(v) << 5) | uint32_t(rd); };

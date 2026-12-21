@@ -3467,6 +3467,7 @@ private:
         vkCreateSemaphore(device_, &sci, nullptr, &acquire_sem_);
         vkCreateSemaphore(device_, &sci, nullptr, &render_sem_);
         dsr::spv::g_safe_spirv = dsr::GetRuntime().config.pvr_safe;
+        dsr::spv::g_relaxed_fp = dsr::GetRuntime().config.relaxed_fp;
         OpenShaderCache();
         if (dsr::GetRuntime().config.pvr_safe)
             LOGI(kTag, "pvr_safe: plainer shaders (no debug names, no invariant position, no variable "
@@ -3615,7 +3616,7 @@ private:
         static bool logged = false;
         if (dir.empty()) return;
         shader::ShaderDiskCache& c = shader::DiskCache();
-        const bool ok = c.Open(dir + "/shaders_spirv.bin", kShaderCacheVersion, dsr::spv::g_safe_spirv ? 1u : 0u);
+        const bool ok = c.Open(dir + "/shaders_spirv.bin", kShaderCacheVersion, (dsr::spv::g_safe_spirv ? 1u : 0u) | (dsr::spv::g_relaxed_fp ? 2u : 0u));
         if (!logged) {
             logged = true;
             if (!ok) LOGW(kTag, "shader disk cache: %s/shaders_spirv.bin cannot be opened: shaders translated each session",
@@ -7739,7 +7740,7 @@ private:
                 if (p) *p = false;
             }
         } force_depth_write;
-        if (dsr::GetRuntime().config.skip_prepass && depth && depth->width >= 256 && st_.depth.depth_test &&
+        if ((dsr::GetRuntime().config.skip_prepass || dsr::GetRuntime().config.prepass_small) && depth && depth->width >= 256 && st_.depth.depth_test &&
             !st_.depth.stencil_test && !shader_depth_test && (st_.depth.depth_func == 2 || st_.depth.depth_func == 4) &&
             !(st_.program[1] && fs->info.writes_depth) && !capture_active_) {
             bool any_color = false;
@@ -7769,7 +7770,10 @@ private:
                     // 2: only alpha-tested depth-only draws (alpha test, or a shader that discards) are left out.
                     const bool alpha_tested =
                         st_.color.alpha_func != 8 || (st_.program[1] && fs && fs->info.uses_discard);
-                    if (ps.learned && (dsr::GetRuntime().config.skip_prepass == 1 || alpha_tested)) {
+                    const int sp = dsr::GetRuntime().config.skip_prepass;
+                    const bool small = dsr::GetRuntime().config.prepass_small > 0 &&
+                                       p.count < dsr::GetRuntime().config.prepass_small;
+                    if (ps.learned && (sp == 1 || (sp != 0 && alpha_tested) || small)) {
                         if (prepass_skip_keys_.size() < 8192) prepass_skip_keys_.insert(pkey);
                         prepass_skipped_++;
                         return;

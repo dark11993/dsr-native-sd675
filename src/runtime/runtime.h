@@ -199,6 +199,13 @@ struct RuntimeConfig {
     // their own downsampled depth) are not drawn; those buffers stay cleared, so the final combine adds nothing. They
     // took 3-9 ms of an Adreno 612 frame in boss fights (more with many particles). No smoke, fog or glow effects.
     bool skip_lowres_fx = false;
+    // relaxed_fp = 1 (experimental, off): fragment shader float arithmetic is mediump (RelaxedPrecision). Adreno then
+    // computes in half precision, which can cut ALU time in lighting shaders and can band, clip or NaN (FSR in half
+    // precision drew red/green noise on the Adreno 612). Test it and look at the picture.
+    bool relaxed_fp = false;
+    // prepass_small = N (experimental, off): depth-only pre-pass draws of fewer than N indices are left out once the
+    // pre-pass has been learned (like skip_prepass); their colour draws write depth instead. 0 = off.
+    int prepass_small = 0;
     // skip_intro = 1: the company logos at the start are skipped (straight to the title movie).
     bool skip_intro = false;
     // geo_cache_mb (settings menu "Geometry cache", from pull request #47): size of the geometry cache (vertex / index

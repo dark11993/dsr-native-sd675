@@ -775,7 +775,7 @@ void ApplyDeviceProfile(const std::string& path, dsr::RuntimeConfig* cfg, const 
             while (fgets(line, sizeof(line), rf)) text += line;
             fclose(rf);
         }
-        if (text.find("device_profile_applied = sd675v7") == std::string::npos &&
+        if (text.find("device_profile_applied = sd675v8") == std::string::npos &&
             text.find("device_profile_applied = sd675") != std::string::npos) {
             // v1 files also get v2's shadow change and v3's depth_discard / split_submit; v4: render scale 0.42, the
             // quarter-size effect buffers not drawn, depth pre-pass kept (skip_prepass 0: no gain on Adreno).
@@ -801,8 +801,17 @@ void ApplyDeviceProfile(const std::string& path, dsr::RuntimeConfig* cfg, const 
             for (const auto& kv : {std::pair<const char*, const char*>{"render_scale", "0.36"},
                                    {"fsr", "1"}, {"fsr_half", "0"}, {"fsr_sharpness", "70"}})
                 if (SaveSetting(path, kv.first, kv.second)) SetProfileValue(cfg, kv.first, kv.second);
-            SaveSetting(path, "device_profile_applied", "sd675v7");
-            LOGI(kTag, "device profile: preset v7 applied (render_scale 0.36, fsr 1, fsr_half 0, fsr_sharpness 70)");
+            // v8 changes no value: render_scale 0.36 now really gives 456x256 (the 288-line floor is gone), and the
+            // save flushes are coalesced. The tag only records that this file has seen this build's presets.
+            for (const auto& kv : {std::pair<const char*, const char*>{"render_scale", "0.36"}})
+                if (older || text.find("device_profile_applied = sd675v7") == std::string::npos)
+                    if (SaveSetting(path, kv.first, kv.second)) SetProfileValue(cfg, kv.first, kv.second);
+            if (older || text.find("device_profile_applied = sd675v7") == std::string::npos)
+                for (const auto& kv : {std::pair<const char*, const char*>{"fsr", "1"}, {"fsr_half", "0"},
+                                       {"fsr_sharpness", "70"}})
+                    if (SaveSetting(path, kv.first, kv.second)) SetProfileValue(cfg, kv.first, kv.second);
+            SaveSetting(path, "device_profile_applied", "sd675v8");
+            LOGI(kTag, "device profile: preset v8 applied");
         }
         return;
     }
@@ -819,7 +828,7 @@ void ApplyDeviceProfile(const std::string& path, dsr::RuntimeConfig* cfg, const 
         SetProfileValue(cfg, key, value);
         set++;
     }
-    SaveSetting(path, "device_profile_applied", "sd675v7");
+    SaveSetting(path, "device_profile_applied", "sd675v8");
     LOGI(kTag, "device profile: %d settings set and written to %s (edit or delete them freely; they are not set "
          "again)", set, path.c_str());
 }
@@ -1043,6 +1052,8 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "shadow_quality")) cfg->shadow_quality = std::clamp(v, 0, 3);
             else if (!strcmp(key, "skip_prepass")) cfg->skip_prepass = std::clamp(v, 0, 2);
             else if (!strcmp(key, "skip_lowres_fx")) cfg->skip_lowres_fx = v != 0;
+            else if (!strcmp(key, "relaxed_fp")) cfg->relaxed_fp = v != 0;
+            else if (!strcmp(key, "prepass_small")) cfg->prepass_small = std::clamp(v, 0, 5000);
             else if (!strcmp(key, "skip_hidden")) cfg->skip_hidden = std::clamp(v, 0, 2);
             else if (!strcmp(key, "performance_mode")) cfg->performance_mode = v != 0;
             else if (!strcmp(key, "texture_mip_skip")) cfg->texture_mip_skip = std::clamp(v, 0, 1);
