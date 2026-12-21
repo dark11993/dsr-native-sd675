@@ -216,6 +216,11 @@ struct RuntimeConfig {
     // fast_core_limit (experimental): use only this many of the fast cores (the fastest ones), and none of the others
     // left out, to act like a phone with fewer fast cores (0 = all).
     int fast_core_limit = 0;
+    // dual_fast_tuning (set by the device profile; Snapdragon 675 / 678 class: exactly two fast cores and four or
+    // more efficiency cores): the render thread is pinned to the fast cores like the game's main thread (it is the
+    // frame's critical path: left to the scheduler it can run on an efficiency core), pipeline compilers run on the
+    // efficiency cores, and the recorder's busy-wait is shorter. Ignored on other chips. 0 = as before.
+    bool dual_fast_tuning = false;
     // touch_gpu: the touch controls are drawn by the game's GPU driver onto each frame (0 = drawn by Android on the CPU).
     bool touch_gpu = true;
     bool record_thread = true;  // record Vulkan commands on a second thread (draw preparation stays on the render thread)
