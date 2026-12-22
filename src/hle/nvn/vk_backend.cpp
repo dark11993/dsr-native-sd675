@@ -6185,6 +6185,7 @@ private:
         if (img.clear_pending) FlushClear(img);
         if (img.cstore_open && to != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) img.cstore_open = false;  // used
         if (img.layout == to) return;
+        NoteBarrierKind(img, img.layout, to);
         RawBarrier(img.image, img.aspect, img.layout, to, uint32_t(img.levels), uint32_t(img.layers));
         img.layout = to;
         img.attach_unsynced = false;
@@ -6259,6 +6260,7 @@ private:
         EndRendering();
         const VkImageLayout dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         if (img.layout != dst) {
+            NoteBarrierKind(img, img.layout, dst);
             RawBarrier(img.image, img.aspect, img.layout, dst, uint32_t(img.levels), uint32_t(img.layers));
             img.layout = dst;
             img.attach_unsynced = false;
@@ -6892,6 +6894,45 @@ private:
         if (!c.cstore_open) return;
         if (ColourStoreStat* st = ColourStat(c)) st->unread++;
         c.cstore_open = false;
+    }
+    // Barrier audit (ab_log = 1): barriers from Transition() and separate clears, by image size, format and layout
+    // change. Fixed table: nothing is allocated or formatted until the 10 s log.
+    struct BarrierKind {
+        int w = 0, h = 0, fmt = 0, from = 0, to = 0;
+        uint64_t n = 0;
+    };
+    static constexpr int kBarrierKinds = 128;
+    BarrierKind barrier_stats_[kBarrierKinds];
+    int barrier_stat_n_ = 0;
+    uint64_t barrier_stat_lost_ = 0;
+    void NoteBarrierKind(const Image& img, VkImageLayout from, VkImageLayout to) {
+        if (!dsr::GetRuntime().config.ab_log) return;
+        for (int i = 0; i < barrier_stat_n_; i++) {
+            BarrierKind& e = barrier_stats_[i];
+            if (e.w == img.width && e.h == img.height && e.fmt == img.nvn_format && e.from == int(from) && e.to == int(to)) {
+                e.n++;
+                return;
+            }
+        }
+        if (barrier_stat_n_ == kBarrierKinds) {
+            barrier_stat_lost_++;
+            return;
+        }
+        barrier_stats_[barrier_stat_n_++] = {img.width, img.height, img.nvn_format, int(from), int(to), 1};
+    }
+    void LogBarrierKinds() {
+        std::sort(barrier_stats_, barrier_stats_ + barrier_stat_n_,
+                  [](const BarrierKind& a, const BarrierKind& b) { return a.n > b.n; });
+        for (int i = 0; i < barrier_stat_n_ && i < 10; i++) {
+            const BarrierKind& e = barrier_stats_[i];
+            LOGI(kTag, "barriers %dx%d fmt %d layout %d -> %d: %llu", e.w, e.h, e.fmt, e.from, e.to,
+                 (unsigned long long)e.n);
+        }
+        if (barrier_stat_lost_)
+            LOGI(kTag, "barriers: %llu not counted (more than %d kinds)", (unsigned long long)barrier_stat_lost_,
+                 kBarrierKinds);
+        barrier_stat_n_ = 0;
+        barrier_stat_lost_ = 0;
     }
     void LogColourStores() {
         // MB at 4 bytes per texel (an estimate for other formats).
@@ -10643,6 +10684,7 @@ private:
         LOGI(kTag, "last 10 s: %llu render passes started, %llu image barriers (%llu for vertex-shader reads of render targets)",
              (unsigned long long)render_passes_, (unsigned long long)barriers_, (unsigned long long)vertex_read_barriers_);
         LogColourStores();
+        LogBarrierKinds();
         if (tile_turbo_)
             LOGI(kTag, "mali_tile_turbo: %llu barriers scoped by layout, %llu kept full (other layouts)",
                  (unsigned long long)turbo_scoped_, (unsigned long long)turbo_full_);
