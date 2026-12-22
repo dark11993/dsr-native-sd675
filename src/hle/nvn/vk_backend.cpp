@@ -3426,6 +3426,11 @@ private:
             LOGI(kTag, "no dynamic rendering: using render pass objects instead%s",
                  lean_images_ ? "; storage usage only on images written as storage images" : "");
         }
+        // A/B diagnostics: which pass path this device runs (stencil: VkRenderingAttachmentInfo has no stencil ops of its
+        // own, pStencilAttachment points at the depth attachment, so stencil uses the depth load / store ops, as the
+        // render pass object path does).
+        LOGI(kTag, "render pass path: %s", rp_fallback_ ? "render pass objects (rp_fallback_)"
+                                                         : "dynamic rendering (begin_rendering_ = vkCmdBeginRendering)");
 
         vkGetDeviceQueue(device_, family_, 0, &queue_);
         VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
