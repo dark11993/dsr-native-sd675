@@ -1061,6 +1061,8 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "relaxed_fp")) cfg->relaxed_fp = v != 0;
             else if (!strcmp(key, "ab_log")) cfg->ab_log = v != 0;
             else if (!strcmp(key, "vs_taint")) cfg->vs_taint = v != 0;
+            else if (!strcmp(key, "split_draws")) cfg->split_draws = std::clamp(v, 32, 5000);
+            else if (!strcmp(key, "split_max")) cfg->split_max = std::clamp(v, 0, 16);
             else if (!strcmp(key, "prepass_small")) cfg->prepass_small = std::clamp(v, 0, 5000);
             else if (!strcmp(key, "skip_hidden")) cfg->skip_hidden = std::clamp(v, 0, 2);
             else if (!strcmp(key, "performance_mode")) cfg->performance_mode = v != 0;

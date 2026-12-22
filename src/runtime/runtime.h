@@ -209,6 +209,10 @@ struct RuntimeConfig {
     // gl_Position; the other vertex ops may be fused into FMAs by the driver. Check the equal-depth fade of a dying
     // character (the same position computed by two shaders) before using it.
     bool vs_taint = false;
+    // split_draws / split_max (A/B for split_submit 1 or 2; defaults = the old constants): a list is split at a render
+    // target change once this many draws were recorded since the last submission, at most split_max times per list.
+    int split_draws = 300;
+    int split_max = 2;
     // prepass_small = N (experimental, off): depth-only pre-pass draws of fewer than N indices are left out once the
     // pre-pass has been learned (like skip_prepass); their colour draws write depth instead. 0 = off.
     int prepass_small = 0;

@@ -5474,6 +5474,7 @@ private:
         LOGI(kTag, "recorder thread on: draws are prepared on the render thread and recorded on a second thread");
     }
     void RunBatch(OpBatch& b) {
+        rec_bytes_run_ += b.used;
         for (size_t at = 0; at < b.used;) {
             auto* h = reinterpret_cast<OpHead*>(b.buf.get() + at);
             uint8_t* p = b.buf.get() + at + kHeadBytes;
@@ -5642,16 +5643,48 @@ private:
     // passes while the rest is still being translated (less latency, steadier finish times). Not when the next
     // slot's previous work has not finished (that wait would stall the render thread), not in profiled or captured
     // frames, at most kMaxSplits per list.
-    static constexpr uint64_t kSplitDraws = 300;
-    static constexpr int kMaxSplits = 2;
+    // settings split_draws (default 300) and split_max (default 2): the old constants kSplitDraws / kMaxSplits.
+    // ---- submit diagnostics (the vkQueueSubmit -4 / silent fault hunt) -------------------------------------------
+    // What each submission held, for the last 8 of them: draws, the recorder's command stream bytes since the previous
+    // submission (rec_bytes_run_: the size of the queued commands, the command buffer itself has no size query),
+    // descriptor set binds and dynamic offsets. Dumped when vkQueueSubmit fails and at the first "no progress marker".
+    struct SubmitRec {
+        uint64_t seq = 0, draws = 0, bytes = 0, dbinds = 0, dyn = 0;
+        int slot = 0;
+        uint32_t marker = 0;
+    };
+    SubmitRec submit_hist_[8];
+    uint64_t submit_hist_n_ = 0;
+    std::mutex submit_hist_mu_;
+    uint64_t rec_bytes_run_ = 0, rec_dbinds_ = 0, rec_dyn_ = 0;           // recorder thread
+    uint64_t last_bytes_ = 0, last_dbinds_ = 0, last_dyn_ = 0;           // recorder thread (SubmitSlot)
+    void NoteSubmit(int slot, uint64_t draws, uint32_t marker, uint64_t seq) {
+        std::lock_guard<std::mutex> lk(submit_hist_mu_);
+        SubmitRec& r = submit_hist_[submit_hist_n_++ % 8];
+        r = {seq, draws, rec_bytes_run_ - last_bytes_, rec_dbinds_ - last_dbinds_, rec_dyn_ - last_dyn_, slot, marker};
+        last_bytes_ = rec_bytes_run_;
+        last_dbinds_ = rec_dbinds_;
+        last_dyn_ = rec_dyn_;
+    }
+    void DumpSubmitHist(const char* why) {
+        std::lock_guard<std::mutex> lk(submit_hist_mu_);
+        const uint64_t n = std::min<uint64_t>(submit_hist_n_, 8);
+        LOGW(kTag, "submit history (%s), oldest first: seq slot draws stream_bytes desc_binds dyn_offsets marker", why);
+        for (uint64_t i = 0; i < n; i++) {
+            const SubmitRec& r = submit_hist_[(submit_hist_n_ - n + i) % 8];
+            LOGW(kTag, "  #%llu slot %d: %llu draws, %llu B, %llu binds, %llu dyn, marker %u", (unsigned long long)r.seq,
+                 r.slot, (unsigned long long)r.draws, (unsigned long long)r.bytes, (unsigned long long)r.dbinds,
+                 (unsigned long long)r.dyn, r.marker);
+        }
+    }
     uint64_t split_from_draw_ = 0;
     uint64_t last_rt_sig_ = 0;  // the previous draw's render targets (Draw)
     int splits_in_list_ = 0;
     uint64_t splits_ = 0;
     void MaybeSplitSubmit() {
         const int mode = dsr::GetRuntime().config.split_submit;
-        if (!recording_ || mode == 0 || (mode == 2 && !split_auto_on_) || splits_in_list_ >= kMaxSplits ||
-            prof_state_ == kProfRecording || capture_active_ || drawn_ - split_from_draw_ < kSplitDraws)
+        if (!recording_ || mode == 0 || (mode == 2 && !split_auto_on_) || splits_in_list_ >= dsr::GetRuntime().config.split_max ||
+            prof_state_ == kProfRecording || capture_active_ || drawn_ - split_from_draw_ < uint64_t(dsr::GetRuntime().config.split_draws))
             return;
         Slot& next = slots_[(slot_ + 1) % kSlots];
         if (next.pending && (next.submits_done.load(std::memory_order_acquire) != next.submits_queued ||
@@ -5714,6 +5747,8 @@ private:
     int gpu_empty_run_ = 0;
     std::chrono::steady_clock::time_point gpu_empty_since_{};
     uint64_t gpu_empty_total_ = 0, gpu_zero_but_ran_ = 0;
+    int hist_dumps_ = 0;  // submit history dumps for silent faults (at most 3, 60 s apart)
+    std::chrono::steady_clock::time_point hist_dump_at_{};
     void CheckSilentFault(const Slot& sl, double ms) {
         if (sl.draws < 50) return;  // too little work to tell
         // -1: no marker to check; 1: the GPU wrote this submission's marker; 0: it did not.
@@ -5739,6 +5774,14 @@ private:
             gpu_empty_since_ = now;
             LOGW(kTag, "a submission of %llu draws %s: watching for a silent GPU fault", (unsigned long long)sl.draws,
                  marker == 0 ? "finished without the GPU writing its progress marker" : "took no GPU time");
+            // Only on the marker's evidence (not a zero timestamp alone), and rate-limited: a run of empty
+            // submissions can start again and again in one fight.
+            const bool due = hist_dumps_ == 0 || now - hist_dump_at_ >= std::chrono::seconds(60);
+            if (marker == 0 && hist_dumps_ < 3 && due) {
+                hist_dumps_++;
+                hist_dump_at_ = now;
+                DumpSubmitHist("progress marker not written");
+            }
         }
         if (gpu_empty_run_ >= 60 && now - gpu_empty_since_ >= std::chrono::seconds(2)) {
             int expected = 0;
@@ -5861,6 +5904,7 @@ private:
             si.signalSemaphoreCount = 1;
             si.pSignalSemaphores = &signal;
         }
+        NoteSubmit(i, sl.draws, sl.marker, sl.seq);
         const auto ts = std::chrono::steady_clock::now();
         VkResult r = vkQueueSubmit(queue_, 1, &si, sl.fence);
         t_submit_.Add(ts);
@@ -5870,7 +5914,10 @@ private:
         NoteLost(r, "vkQueueSubmit");
         if (r != VK_SUCCESS) {
             static std::atomic<bool> logged{false};
-            if (!logged.exchange(true)) LOGW(kTag, "vkQueueSubmit failed: %d", r);
+            if (!logged.exchange(true)) {
+                LOGW(kTag, "vkQueueSubmit failed: %d", r);
+                DumpSubmitHist("vkQueueSubmit failed");
+            }
             vkQueueSubmit(queue_, 0, nullptr, sl.fence);  // the render thread waits on this fence
         }
         sl.submits_done.fetch_add(1, std::memory_order_release);
@@ -8999,6 +9046,8 @@ private:
         if (d.layout != bound_layout_ || sets[0] != bound_sets_[0] || sets[1] != bound_sets_[1] ||
             dyn_count != bound_dyn_count_ || memcmp(dyn_offsets, bound_dyn_, dyn_count * 4) != 0) {
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d.layout, 0, 2, sets, dyn_count, dyn_offsets);
+            rec_dbinds_++;
+            rec_dyn_ += dyn_count;
             if (d.layout != bound_layout_) push_valid_ = false;
             bound_layout_ = d.layout;
             bound_sets_[0] = sets[0];
