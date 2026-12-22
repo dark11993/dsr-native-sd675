@@ -1059,6 +1059,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "skip_prepass")) cfg->skip_prepass = std::clamp(v, 0, 2);
             else if (!strcmp(key, "skip_lowres_fx")) cfg->skip_lowres_fx = v != 0;
             else if (!strcmp(key, "relaxed_fp")) cfg->relaxed_fp = v != 0;
+            else if (!strcmp(key, "ab_log")) cfg->ab_log = v != 0;
             else if (!strcmp(key, "prepass_small")) cfg->prepass_small = std::clamp(v, 0, 5000);
             else if (!strcmp(key, "skip_hidden")) cfg->skip_hidden = std::clamp(v, 0, 2);
             else if (!strcmp(key, "performance_mode")) cfg->performance_mode = v != 0;

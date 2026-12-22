@@ -572,6 +572,7 @@ struct Image {
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkFormatFeatureFlags features = 0;
     bool written = false;  // has the GPU (or an upload) put anything in it
+    bool cstore_open = false;  // colour_store diagnostics: a pass stored this image and nothing has used it since
     bool uploaded = false;
     bool icon_atlas = false;   // the game's button-icon atlas (SetButtonIcons)
     uint32_t icon_gen = 0;     // g_icons_gen when it was last uploaded
@@ -6134,6 +6135,7 @@ private:
         if (img.store_key && to != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL && !img.clear_pending)
             DepthStoreUsed(img, true);
         if (img.clear_pending) FlushClear(img);
+        if (img.cstore_open && to != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) img.cstore_open = false;  // used
         if (img.layout == to) return;
         RawBarrier(img.image, img.aspect, img.layout, to, uint32_t(img.levels), uint32_t(img.layers));
         img.layout = to;
@@ -6160,6 +6162,7 @@ private:
                                  0, nullptr, 0, nullptr, 1, &b);
         });
         img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        img.cstore_open = false;  // readable without a Transition(): counted as used
         img.attach_unsynced = false;
         img.frag_only_sync = true;
     }
@@ -6192,6 +6195,7 @@ private:
         // pass left without reading it (the game clears its main depth buffer this way about once a frame).
         if (img.store_key)
             DepthStoreUsed(img, !(img.clear_aspect == img.aspect && img.levels == 1 && img.layers == 1));
+        if (img.clear_aspect == img.aspect && img.levels == 1 && img.layers == 1) ColourStoreWholeClear(img);
         img.clear_pending = false;
         // Predicts the next clear of this image: done early (EarlyClear) only if this one cost a pass. A clear done
         // separately with no pass open costs nothing extra, and predicting from it made the prediction stick: the
@@ -6800,6 +6804,64 @@ private:
     }
     bool load_skip_ = true;
     uint64_t loads_skipped_ = 0;
+    // ---- colour store diagnostics (measurement only; changes no store op) --------------------------------------
+    // For each colour target size: how many passes stored it, and how many of those stores were never used: the next
+    // thing that happened to the image was a pass that clears it or does not load it (covered), or a whole-image clear.
+    // A use = a pass that loads it, or Transition() to any layout but the colour attachment (sampled, copied, blitted).
+    // An estimate: a reader that bypasses Transition() would show as "unread". The stats are logged every 10 s as
+    // "colour stores". If the unread share of a target is high, a learned store drop like DepthSlot is the next step.
+    // Fixed table (no heap allocation on the frame path), formatted only when logged. ab_log = 1 turns it on.
+    struct ColourStoreStat {
+        int w = 0, h = 0, fmt = 0;
+        uint64_t stores = 0, unread = 0;
+    };
+    static constexpr int kColourStats = 64;
+    ColourStoreStat colour_stats_[kColourStats];
+    int colour_stat_n_ = 0;
+    uint64_t colour_stat_lost_ = 0;  // events of targets past the table's size
+    ColourStoreStat* ColourStat(const Image& img) {
+        for (int i = 0; i < colour_stat_n_; i++) {
+            ColourStoreStat& e = colour_stats_[i];
+            if (e.w == img.width && e.h == img.height && e.fmt == img.nvn_format) return &e;
+        }
+        if (colour_stat_n_ == kColourStats) {
+            colour_stat_lost_++;
+            return nullptr;
+        }
+        ColourStoreStat& e = colour_stats_[colour_stat_n_++];
+        e = {img.width, img.height, img.nvn_format, 0, 0};
+        return &e;
+    }
+    void ColourStoreBegin(Image& c, VkAttachmentLoadOp load) {
+        if (!dsr::GetRuntime().config.ab_log) return;
+        if (ColourStoreStat* st = ColourStat(c)) {
+            if (c.cstore_open && load != VK_ATTACHMENT_LOAD_OP_LOAD) st->unread++;  // overwritten unread
+            st->stores++;
+        }
+        c.cstore_open = true;
+    }
+    void ColourStoreWholeClear(Image& c) {
+        if (!c.cstore_open) return;
+        if (ColourStoreStat* st = ColourStat(c)) st->unread++;
+        c.cstore_open = false;
+    }
+    void LogColourStores() {
+        // MB at 4 bytes per texel (an estimate for other formats).
+        const auto mb = [](const ColourStoreStat& e, uint64_t n) { return double(e.w) * e.h * 4.0 * double(n) / (1024.0 * 1024.0); };
+        std::sort(colour_stats_, colour_stats_ + colour_stat_n_, [&](const ColourStoreStat& a, const ColourStoreStat& b) {
+            return mb(a, a.unread) > mb(b, b.unread);
+        });
+        for (int i = 0; i < colour_stat_n_ && i < 8; i++) {
+            const ColourStoreStat& e = colour_stats_[i];
+            LOGI(kTag, "colour stores %dx%d fmt %d: %llu stored (%.0f MB), %llu never used (%.0f MB)", e.w, e.h, e.fmt,
+                 (unsigned long long)e.stores, mb(e, e.stores), (unsigned long long)e.unread, mb(e, e.unread));
+        }
+        if (colour_stat_lost_)
+            LOGI(kTag, "colour stores: %llu events not counted (more than %d target kinds)",
+                 (unsigned long long)colour_stat_lost_, kColourStats);
+        colour_stat_n_ = 0;
+        colour_stat_lost_ = 0;
+    }
     // ---- depth_discard: depth not stored when nothing reads it --------------------------------------------------
     // A pass stores its depth when it ends (on a tile-based GPU: every tile written out, 3.7 MB at 1280x720 D24S8).
     // Often nothing reads it: the next pass on the image clears it. Whether one does is only known at that next use,
@@ -6986,6 +7048,7 @@ private:
                     a.clearValue = c->clear_value;
                 }
                 a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                ColourStoreBegin(*c, a.loadOp);
                 c->attach_unsynced = true;
                 c->attach_gen++;
                 if (c->attached_list != list_counter_ && IsWatchedTexture(c->addr) && watch_logs_++ < 40)
@@ -10529,6 +10592,7 @@ private:
         }
         LOGI(kTag, "last 10 s: %llu render passes started, %llu image barriers (%llu for vertex-shader reads of render targets)",
              (unsigned long long)render_passes_, (unsigned long long)barriers_, (unsigned long long)vertex_read_barriers_);
+        LogColourStores();
         if (tile_turbo_)
             LOGI(kTag, "mali_tile_turbo: %llu barriers scoped by layout, %llu kept full (other layouts)",
                  (unsigned long long)turbo_scoped_, (unsigned long long)turbo_full_);

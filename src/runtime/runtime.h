@@ -203,6 +203,8 @@ struct RuntimeConfig {
     // computes in half precision, which can cut ALU time in lighting shaders and can band, clip or NaN (FSR in half
     // precision drew red/green noise on the Adreno 612). Test it and look at the picture.
     bool relaxed_fp = false;
+    // ab_log = 1 (off): extra 10 s diagnostics for the Adreno A/B runs: colour stores never used, barriers by kind.
+    bool ab_log = false;
     // prepass_small = N (experimental, off): depth-only pre-pass draws of fewer than N indices are left out once the
     // pre-pass has been learned (like skip_prepass); their colour draws write depth instead. 0 = off.
     int prepass_small = 0;
