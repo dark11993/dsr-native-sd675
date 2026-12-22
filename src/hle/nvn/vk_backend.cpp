@@ -3474,6 +3474,7 @@ private:
         vkCreateSemaphore(device_, &sci, nullptr, &render_sem_);
         dsr::spv::g_safe_spirv = dsr::GetRuntime().config.pvr_safe;
         dsr::spv::g_relaxed_fp = dsr::GetRuntime().config.relaxed_fp;
+        dsr::spv::g_vs_taint = dsr::GetRuntime().config.vs_taint;
         OpenShaderCache();
         if (dsr::GetRuntime().config.pvr_safe)
             LOGI(kTag, "pvr_safe: plainer shaders (no debug names, no invariant position, no variable "
@@ -3622,7 +3623,7 @@ private:
         static bool logged = false;
         if (dir.empty()) return;
         shader::ShaderDiskCache& c = shader::DiskCache();
-        const bool ok = c.Open(dir + "/shaders_spirv.bin", kShaderCacheVersion, (dsr::spv::g_safe_spirv ? 1u : 0u) | (dsr::spv::g_relaxed_fp ? 2u : 0u));
+        const bool ok = c.Open(dir + "/shaders_spirv.bin", kShaderCacheVersion, (dsr::spv::g_safe_spirv ? 1u : 0u) | (dsr::spv::g_relaxed_fp ? 2u : 0u) | (dsr::spv::g_vs_taint ? 4u : 0u));
         if (!logged) {
             logged = true;
             if (!ok) LOGW(kTag, "shader disk cache: %s/shaders_spirv.bin cannot be opened: shaders translated each session",

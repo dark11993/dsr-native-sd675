@@ -21,6 +21,7 @@
 #include "hle/nvn/layout.h"
 #include "hle/nvn/shader/translator.h"
 #include "hle/nvn/shader/shader_disk_cache.h"
+#include "hle/nvn/shader/spirv_builder.h"
 #include "hle/registry.h"
 #include "hle/os/os.h"
 #include "loader/dynamic_thunks.h"
@@ -57,7 +58,44 @@ F Hle(const char* mangled) {
 }
 
 // ---- device profiles -----------------------------------------------------------------------------
-static void TestDeviceProfile() {
+static // vs_taint: NoContraction stays on every op that can reach the position, also through access chains and branch guards.
+void TestVsTaintCone() {
+    dsr::spv::Builder b;
+    b.exact_float = true;
+    b.taint_cone = true;
+    const auto f = b.TypeFloat();
+    const auto pf = b.TypePointer(SpvStorageClassFunction, f);
+    const auto pos = b.NewId(), var = b.NewId(), reg = b.NewId(), label = b.NewId();
+    b.position_var = pos;
+    const auto one = b.ConstFloat(1.0f);
+    const auto in_pos = b.OpResult(SpvOpFMul, f, {one, one});  // -> reg -> position component
+    const auto in_var = b.OpResult(SpvOpFAdd, f, {one, one});  // -> varying only
+    const auto guard = b.OpResult(SpvOpFSub, f, {one, one});   // -> a branch condition
+    b.Op(SpvOpStore, {reg, in_pos});
+    const auto load = b.OpResult(SpvOpLoad, f, {reg});
+    const auto chain = b.OpResult(SpvOpAccessChain, pf, {pos, b.ConstUint(0)});
+    b.Op(SpvOpStore, {chain, load});
+    // the clip-z remap: read back through a chain, compute, store through the same chain
+    const auto z = b.OpResult(SpvOpLoad, f, {chain});
+    const auto remap = b.OpResult(SpvOpFMul, f, {z, one});
+    b.Op(SpvOpStore, {chain, remap});
+    b.Op(SpvOpStore, {var, in_var});
+    const auto cond = b.OpResult(SpvOpFOrdLessThan, b.TypeBool(), {guard, one});
+    b.Op(SpvOpBranchConditional, {cond, label, label});
+    const std::vector<uint32_t> words = b.Finish(b.NewId(), b.NewId());
+    auto exact = [&](uint32_t id) {
+        for (size_t i = 5; i < words.size() && (words[i] >> 16) != 0; i += words[i] >> 16)
+            if ((words[i] & 0xffff) == SpvOpDecorate && words[i + 1] == id && words[i + 2] == SpvDecorationNoContraction)
+                return true;
+        return false;
+    };
+    CHECK(exact(in_pos));
+    CHECK(exact(remap));
+    CHECK(exact(guard));
+    CHECK(!exact(in_var));
+}
+
+void TestDeviceProfile() {
     using dsr::device::Detect;
     using dsr::device::Profile;
     CHECK(Detect("SM6150", "Adreno612", "auto") == Profile::Sd675Adreno612);
@@ -1549,7 +1587,7 @@ static void TestMods() {
 
 int main() {
     struct T { const char* name; void (*fn)(); } tests[] = {
-        {"device_profile", TestDeviceProfile},
+        {"device_profile", TestDeviceProfile}, {"vs_taint_cone", TestVsTaintCone},
         {"lz4", TestLz4},
         {"shader_disk_cache", TestShaderDiskCache},
         {"sha256", TestSha256},

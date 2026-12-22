@@ -205,6 +205,10 @@ struct RuntimeConfig {
     bool relaxed_fp = false;
     // ab_log = 1 (off): extra 10 s diagnostics for the Adreno A/B runs: colour stores never used, barriers by kind.
     bool ab_log = false;
+    // vs_taint = 1 (experimental, off): vertex shaders keep NoContraction only on the float ops that can reach
+    // gl_Position; the other vertex ops may be fused into FMAs by the driver. Check the equal-depth fade of a dying
+    // character (the same position computed by two shaders) before using it.
+    bool vs_taint = false;
     // prepass_small = N (experimental, off): depth-only pre-pass draws of fewer than N indices are left out once the
     // pre-pass has been learned (like skip_prepass); their colour draws write depth instead. 0 = off.
     int prepass_small = 0;

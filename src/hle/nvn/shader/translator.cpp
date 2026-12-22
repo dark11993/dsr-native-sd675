@@ -186,6 +186,7 @@ public:
         // dying characters vanished). Hence no driver-chosen fusing here, and an invariant gl_Position.
         b_.exact_float = stage_ == Stage::Vertex;
         b_.relaxed_float = stage_ == Stage::Fragment && spv::g_relaxed_fp;
+        b_.taint_cone = stage_ == Stage::Vertex && spv::g_vs_taint;
         Setup();
         if (stage_ == Stage::Fragment && opt_.depth_test_func) EmitDepthTest();
         const size_t count = (size_ - kCodeOffset) / 8;
@@ -531,6 +532,7 @@ private:
         if (addr >= 0x70 && addr < 0x80) {
             const bool first = !position_;
             Id pos = BuiltinVar(&position_, SpvStorageClassOutput, t_v4f_, SpvBuiltInPosition, "gl_Position");
+            b_.position_var = pos;
             if (first && !spv::g_safe_spirv) b_.Decorate(pos, SpvDecorationInvariant, {});
             StoreComponent(pos, (addr - 0x70) / 4, f);
             return;
