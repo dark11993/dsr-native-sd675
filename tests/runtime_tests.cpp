@@ -58,8 +58,8 @@ F Hle(const char* mangled) {
 }
 
 // ---- device profiles -----------------------------------------------------------------------------
-static // vs_taint: NoContraction stays on every op that can reach the position, also through access chains and branch guards.
-void TestVsTaintCone() {
+// vs_taint: NoContraction stays on every op that can reach the position, also through access chains and branch guards.
+static void TestVsTaintCone() {
     dsr::spv::Builder b;
     b.exact_float = true;
     b.taint_cone = true;
@@ -95,7 +95,7 @@ void TestVsTaintCone() {
     CHECK(!exact(in_var));
 }
 
-void TestDeviceProfile() {
+static void TestDeviceProfile() {
     using dsr::device::Detect;
     using dsr::device::Profile;
     CHECK(Detect("SM6150", "Adreno612", "auto") == Profile::Sd675Adreno612);
