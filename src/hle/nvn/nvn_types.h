@@ -76,35 +76,65 @@ struct BlendStateObj {
     int target = 0;
     int src_rgb = 2, dst_rgb = 1, src_a = 2, dst_a = 1;  // ONE, ZERO
     int eq_rgb = 1, eq_a = 1;                             // ADD
+    bool operator==(const BlendStateObj& o) const {
+        return target == o.target && src_rgb == o.src_rgb && dst_rgb == o.dst_rgb && src_a == o.src_a &&
+               dst_a == o.dst_a && eq_rgb == o.eq_rgb && eq_a == o.eq_a;
+    }
+    bool operator!=(const BlendStateObj& o) const { return !(*this == o); }
 };
 struct ColorStateObj {
     uint32_t blend_enable = 0;  // bit per render target
     int logic_op = 3;           // COPY
     int alpha_func = 8;         // ALWAYS
+    bool operator==(const ColorStateObj& o) const {
+        return blend_enable == o.blend_enable && logic_op == o.logic_op && alpha_func == o.alpha_func;
+    }
+    bool operator!=(const ColorStateObj& o) const { return !(*this == o); }
 };
 struct ChannelMaskStateObj {
     uint32_t mask = 0xFFFFFFFF;  // 4 bits (RGBA) per render target
+    bool operator==(const ChannelMaskStateObj& o) const { return mask == o.mask; }
+    bool operator!=(const ChannelMaskStateObj& o) const { return mask != o.mask; }
 };
 struct DepthStencilStateObj {
     bool depth_test = false, depth_write = true, stencil_test = false;
     int depth_func = 2;  // LESS
     int stencil_func[2] = {8, 8};
     int stencil_fail[2] = {1, 1}, depth_fail[2] = {1, 1}, depth_pass[2] = {1, 1};  // KEEP
+    bool operator==(const DepthStencilStateObj& o) const {
+        return depth_test == o.depth_test && depth_write == o.depth_write && stencil_test == o.stencil_test &&
+               depth_func == o.depth_func && stencil_func[0] == o.stencil_func[0] &&
+               stencil_func[1] == o.stencil_func[1] && stencil_fail[0] == o.stencil_fail[0] &&
+               stencil_fail[1] == o.stencil_fail[1] && depth_fail[0] == o.depth_fail[0] &&
+               depth_fail[1] == o.depth_fail[1] && depth_pass[0] == o.depth_pass[0] &&
+               depth_pass[1] == o.depth_pass[1];
+    }
+    bool operator!=(const DepthStencilStateObj& o) const { return !(*this == o); }
 };
 struct PolygonStateObj {
     int cull = 0;        // NONE
     int front_face = 1;  // CCW
     int mode = 2;        // FILL
     int offset_enables = 0;
+    bool operator==(const PolygonStateObj& o) const {
+        return cull == o.cull && front_face == o.front_face && mode == o.mode && offset_enables == o.offset_enables;
+    }
+    bool operator!=(const PolygonStateObj& o) const { return !(*this == o); }
 };
 struct MultisampleStateObj {
     bool enable = false;
     int samples = 0;
+    bool operator==(const MultisampleStateObj& o) const { return enable == o.enable && samples == o.samples; }
+    bool operator!=(const MultisampleStateObj& o) const { return !(*this == o); }
 };
 struct VertexAttribObj {
     int format = 0;
     int offset = 0;
     int stream = 0;
+    bool operator==(const VertexAttribObj& o) const {
+        return format == o.format && offset == o.offset && stream == o.stream;
+    }
+    bool operator!=(const VertexAttribObj& o) const { return !(*this == o); }
 };
 // NVNtextureView: selects part of a texture (one mip level / a layer range), or reinterprets it.
 struct TextureViewObj {
@@ -117,6 +147,8 @@ struct TextureViewObj {
 struct VertexStreamObj {
     int stride = 0;
     int divisor = 0;
+    bool operator==(const VertexStreamObj& o) const { return stride == o.stride && divisor == o.divisor; }
+    bool operator!=(const VertexStreamObj& o) const { return !(*this == o); }
 };
 struct SamplerObj {
     int min_filter = 1, mag_filter = 1;  // LINEAR
@@ -124,7 +156,13 @@ struct SamplerObj {
     float lod_min = -1000.0f, lod_max = 1000.0f, lod_bias = 0.0f;
     int compare_mode = 0, compare_func = 8;
     float max_anisotropy = 1.0f;
-    bool operator==(const SamplerObj& o) const { return memcmp(this, &o, sizeof(*this)) == 0; }
+    bool operator==(const SamplerObj& o) const {
+        return min_filter == o.min_filter && mag_filter == o.mag_filter && wrap[0] == o.wrap[0] &&
+               wrap[1] == o.wrap[1] && wrap[2] == o.wrap[2] && lod_min == o.lod_min && lod_max == o.lod_max &&
+               lod_bias == o.lod_bias && compare_mode == o.compare_mode && compare_func == o.compare_func &&
+               max_anisotropy == o.max_anisotropy;
+    }
+    bool operator!=(const SamplerObj& o) const { return !(*this == o); }
 };
 
 struct ShaderCode {

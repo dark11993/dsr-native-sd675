@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "hle/nvn/shader/spirv_builder.h"
 
@@ -190,12 +192,28 @@ public:
         Setup();
         if (stage_ == Stage::Fragment && opt_.depth_test_func) EmitDepthTest();
         const size_t count = (size_ - kCodeOffset) / 8;
+        // Precompute branch targets so predicated instructions are only coalesced (and values cached across them)
+        // where no branch can land in the middle of the run.
+        for (size_t idx = 0; idx < count; idx++) {
+            if (idx % 4 == 0) continue;
+            uint64_t inst;
+            memcpy(&inst, code_ + kCodeOffset + idx * 8, 8);
+            const Decoded d = Patterns().Decode(inst);
+            if (d.op != Op::BRA && d.op != Op::SYNC && d.op != Op::SSY) continue;
+            const uint32_t save = pc_;
+            pc_ = uint32_t(idx * 8);
+            const uint32_t target = BranchTarget(inst);
+            pc_ = save;
+            branch_targets_.insert(target);
+        }
         bool ended = false;
         for (size_t idx = 0; idx < count && !ended && error_.empty(); idx++) {
             if (idx % 4 == 0) continue;  // scheduling control word
             uint64_t inst;
             memcpy(&inst, code_ + kCodeOffset + idx * 8, 8);
             pc_ = uint32_t(idx * 8);
+            // A predicated run must end before a branch target or an enclosing block's reconvergence label.
+            if (open_pred_ && branch_targets_.count(pc_)) ClosePredBlock();
             // Close conditional blocks that end here (their SSY reconvergence point).
             while (!blocks_.empty() && blocks_.back().end == pc_) {
                 if (!blocks_.back().closed) b_.Op(SpvOpBranch, {blocks_.back().merge});
@@ -205,15 +223,18 @@ public:
                 for (int r = 0; r < 256; r++)
                     if (known_[r].kind != before[r].kind || known_[r].value != before[r].value) known_[r] = Known{};
                 blocks_.pop_back();
+                ClearValueCache();
             }
             while (!ssy_.empty() && ssy_.back() == pc_) ssy_.pop_back();
             if (skip_until_) {
                 if (pc_ < skip_until_) continue;  // jumped over (dead code)
                 skip_until_ = 0;
             }
+            if (branch_targets_.count(pc_)) ClearValueCache();
             info_.instruction_count++;
             ended = Emit(inst);
         }
+        if (open_pred_) ClosePredBlock();
         if (!error_.empty()) return Fail(r, error_);
         if (!ended) return Fail(r, "no EXIT found");
         // Entry point + execution modes.
@@ -280,20 +301,49 @@ private:
         }
         return reg_[r];
     }
+    // Straight-line value caching: within one dominance region (cleared at every branch/label/conditional merge),
+    // a GPR's last written value is reused instead of reloaded from its Function variable, and loads from
+    // immutable uniform constant buffers / descriptors are not repeated. Bitcasts disappear when a float result
+    // is consumed directly after being written. This cuts the instruction count of DS1's long straight-line
+    // lighting/vertex shaders that read the same register, constant and texture descriptor many times; control
+    // flow still reads the variables, so merge semantics and vs_taint dependencies are unchanged.
+    Id reg_u_[256] = {}, reg_f_[256] = {};
+    std::unordered_map<uint64_t, Id> cbuf_cache_, cbuf_dyn_cache_;
+    std::unordered_map<Id, Id> desc_cache_;
+    void ClearValueCache() {
+        memset(reg_u_, 0, sizeof(reg_u_));
+        memset(reg_f_, 0, sizeof(reg_f_));
+        cbuf_cache_.clear();
+        cbuf_dyn_cache_.clear();
+        desc_cache_.clear();
+    }
     Id GetU(uint32_t r) {
         if (r == 255) return b_.ConstUint(0);
-        return b_.OpResult(SpvOpLoad, t_u32_, {RegVar(r)});
+        if (reg_u_[r]) return reg_u_[r];
+        Id v = b_.OpResult(SpvOpLoad, t_u32_, {RegVar(r)});
+        reg_u_[r] = v;
+        return v;
     }
     Id GetF(uint32_t r) {
         if (r == 255) return b_.ConstFloat(0.0f);
-        return BitcastF(GetU(r));
+        if (reg_f_[r]) return reg_f_[r];
+        Id v = BitcastF(GetU(r));
+        reg_f_[r] = v;
+        return v;
     }
     void SetU(uint32_t r, Id v, Known k = {}) {
         if (r == 255) return;
         b_.Op(SpvOpStore, {RegVar(r), v});
         known_[r] = predicated_ ? Known{} : k;
+        reg_u_[r] = v;
+        reg_f_[r] = 0;
     }
-    void SetF(uint32_t r, Id f) { SetU(r, BitcastU(f)); }
+    void SetF(uint32_t r, Id f) {
+        if (r == 255) return;
+        Id u = BitcastU(f);
+        SetU(r, u);
+        reg_f_[r] = f;
+    }
     Id BitcastF(Id u) { return b_.OpResult(SpvOpBitcast, t_f32_, {u}); }
     Id BitcastU(Id v) { return b_.OpResult(SpvOpBitcast, t_u32_, {v}); }
     Id BitcastI(Id v) { return b_.OpResult(SpvOpBitcast, t_i32_, {v}); }
@@ -342,14 +392,20 @@ private:
         if (idx < 18) info_.cbuf_bytes[idx] = std::max(info_.cbuf_bytes[idx], std::min<uint32_t>(bytes, kCbufVec4s * 16));
     }
     Id Cbuf(uint32_t idx, uint32_t byte_offset) {
+        const uint64_t key = (uint64_t(idx) << 32) | byte_offset;
+        if (const auto it = cbuf_cache_.find(key); it != cbuf_cache_.end()) return it->second;
         Id var = CbufVar(idx);
         CbufReach(idx, ((byte_offset % (kCbufVec4s * 16)) | 15) + 1);
         Id p = b_.OpResult(SpvOpAccessChain, b_.TypePointer(SpvStorageClassUniform, t_u32_),
                            {var, b_.ConstUint(0), b_.ConstUint((byte_offset >> 4) % kCbufVec4s),
                             b_.ConstUint((byte_offset >> 2) & 3)});
-        return b_.OpResult(SpvOpLoad, t_u32_, {p});
+        Id v = b_.OpResult(SpvOpLoad, t_u32_, {p});
+        cbuf_cache_[key] = v;
+        return v;
     }
     Id CbufDynamic(uint32_t idx, Id byte_offset) {
+        const uint64_t key = (uint64_t(idx) << 32) | byte_offset;
+        if (const auto it = cbuf_dyn_cache_.find(key); it != cbuf_dyn_cache_.end()) return it->second;
         Id var = CbufVar(idx);
         CbufReach(idx, kCbufVec4s * 16);
         Id vec_index = b_.OpResult(SpvOpShiftRightLogical, t_u32_, {byte_offset, b_.ConstUint(4)});
@@ -359,7 +415,15 @@ private:
         Id p = b_.OpResult(SpvOpAccessChain, b_.TypePointer(SpvStorageClassUniform, t_v4u_),
                            {var, b_.ConstUint(0), vec_index});
         Id v = b_.OpResult(SpvOpLoad, t_v4u_, {p});
-        return b_.OpResult(SpvOpVectorExtractDynamic, t_u32_, {v, comp});
+        Id r = b_.OpResult(SpvOpVectorExtractDynamic, t_u32_, {v, comp});
+        cbuf_dyn_cache_[key] = r;
+        return r;
+    }
+    Id LoadUniformDesc(Id var, Id type) {
+        if (const auto it = desc_cache_.find(var); it != desc_cache_.end()) return it->second;
+        Id v = b_.OpResult(SpvOpLoad, type, {var});
+        desc_cache_[var] = v;
+        return v;
     }
 
     // ---- operands ---------------------------------------------------------------------------------------------
@@ -671,7 +735,7 @@ private:
         Id y = b_.OpResult(SpvOpConvertFToS, t_i32_, {b_.OpResult(SpvOpCompositeExtract, t_f32_, {coord, 1u})});
         Id z = b_.OpResult(SpvOpCompositeExtract, t_f32_, {coord, 2u});
         Id var = TextureVar(31, false, TexDim::D2, false);
-        Id sampled = b_.OpResult(SpvOpLoad, tex_type_[31], {var});
+        Id sampled = LoadUniformDesc(var, tex_type_[31]);
         Id image = b_.OpResult(SpvOpImage, tex_image_type_[31], {sampled});
         Id xy = b_.OpResult(SpvOpCompositeConstruct, t_v2i_, {x, y});
         Id texel = b_.OpResult(SpvOpImageFetch, t_v4f_, {image, xy, uint32_t(SpvImageOperandsLodMask), b_.ConstInt(0)});
@@ -827,7 +891,7 @@ private:
         }
         Id dref = dc ? GetF(meta++) : 0;
 
-        Id image = b_.OpResult(SpvOpLoad, sampled_type, {var});
+        Id image = LoadUniformDesc(var, sampled_type);
         if (dc && dim == TexDim::D2) {
             // Depth compare (shadow maps): 2x2 percentage-closer filtering done here, from four point-sampled
             // compares. Hardware does this when a compare sampler filters linearly, but some depth formats
@@ -971,7 +1035,7 @@ private:
             Id vt = c.size() == 2 ? t_v2i_ : c.size() == 3 ? t_v3i_ : b_.TypeVector(t_i32_, 4);
             coords = b_.OpResult(SpvOpCompositeConstruct, vt, std::vector<uint32_t>(c.begin(), c.end()));
         }
-        Id sampled = b_.OpResult(SpvOpLoad, tex_type_[slot], {var});
+        Id sampled = LoadUniformDesc(var, tex_type_[slot]);
         Id image = b_.OpResult(SpvOpImage, tex_image_type_[slot], {sampled});
         Id r = b_.OpResult(SpvOpImageFetch, t_v4f_, {image, coords, uint32_t(SpvImageOperandsLodMask), b_.ConstInt(0)});
         WriteMasked(dest, mask, r);
@@ -1021,7 +1085,7 @@ private:
             }
             meta++;
         }
-        Id sampled = b_.OpResult(SpvOpLoad, dc ? shadow_type_[slot] : tex_type_[slot], {var});
+        Id sampled = LoadUniformDesc(var, dc ? shadow_type_[slot] : tex_type_[slot]);
         if (!dc && dim == TexDim::D2) {
             // Plain gathers are done as four texel fetches (clamp to edge), which is what a gather returns by
             // definition: Adreno returns zeros for gathers from 32-bit float textures.
@@ -1161,7 +1225,7 @@ private:
         for (uint32_t k = 0; k < 4; k++)
             texel.push_back((mask >> k & 1) ? GetF(r++) : b_.ConstFloat(k == 3 ? 1.0f : 0.0f));
         Id value = b_.OpResult(SpvOpCompositeConstruct, t_v4f_, texel);
-        Id img = b_.OpResult(SpvOpLoad, image_type_[slot], {image_[slot]});
+        Id img = LoadUniformDesc(image_[slot], image_type_[slot]);
         b_.Op(SpvOpImageWrite, {img, coords, value});
     }
 
@@ -1262,6 +1326,36 @@ private:
         SetU(dest, result);
     }
 
+    // ---- predicated instruction blocks -----------------------------------------------------------------------
+    // A run of consecutive instructions guarded by the same predicate (no predicate write or control flow between)
+    // shares one SPIR-V selection: one branch/merge pair instead of one per instruction. DS1's lighting and
+    // particle fragment shaders have long predicated runs; the old per-instruction `if` blocks made a forest of
+    // tiny single-instruction basic blocks that Adreno's compiler scalarized and could not schedule across.
+    bool open_pred_ = false;
+    uint32_t open_guard_ = 0;
+    Id open_merge_ = 0;
+    std::unordered_set<uint32_t> branch_targets_;
+    void OpenPredBlock(uint32_t guard) {
+        Id cond = GetPred(guard & 7, guard & 8);
+        Id body = b_.NewId();
+        open_merge_ = b_.NewId();
+        open_guard_ = guard;
+        b_.Op(SpvOpSelectionMerge, {open_merge_, uint32_t(SpvSelectionControlMaskNone)});
+        b_.Op(SpvOpBranchConditional, {cond, body, open_merge_});
+        b_.Label(body);
+        predicated_ = true;
+        open_pred_ = true;
+    }
+    void ClosePredBlock() {
+        if (!open_pred_) return;
+        b_.Op(SpvOpBranch, {open_merge_});
+        b_.Label(open_merge_);
+        open_pred_ = false;
+        predicated_ = false;
+        open_merge_ = 0;
+        ClearValueCache();  // any register may or may not have been written in the guarded block
+    }
+
     // ---- instruction emission -------------------------------------------------------------------------------
     // Returns true when translation is finished (unconditional EXIT or KIL).
     bool Emit(uint64_t i) {
@@ -1269,6 +1363,13 @@ private:
         const uint32_t guard = uint32_t(Bits(i, 16, 4));
         const bool predicated = (guard & 7) != 7 || (guard & 8);
         if (guard == 0xF) return false;  // @!PT: never executes
+        const bool predicate_writer = d.op == Op::FSETP || d.op == Op::ISETP || d.op == Op::PSETP;
+        const bool control_flow = d.op == Op::EXIT || d.op == Op::KIL || d.op == Op::SSY || d.op == Op::BRA ||
+                                  d.op == Op::SYNC || d.op == Op::PBK || d.op == Op::BRK || d.op == Op::PCNT ||
+                                  d.op == Op::CONT;
+        if (open_pred_ && (!predicated || control_flow || predicate_writer || guard != open_guard_))
+            ClosePredBlock();
+        if (control_flow) ClearValueCache();
 
         // Instructions that change control flow or end the program.
         switch (d.op) {
@@ -1326,8 +1427,17 @@ private:
             default: break;
         }
 
+        // Normal predicated instructions join the open run (or start one); predicate writers and control flow get
+        // their own single-instruction selection.
+        if (predicated && d.op != Op::EXIT && d.op != Op::KIL) {
+            if (!open_pred_) OpenPredBlock(guard);
+            EmitOp(i, d);
+            if (predicate_writer) ClosePredBlock();
+            return false;
+        }
+
         Id merge = 0;
-        if (predicated) {
+        if (predicated) {  // predicated EXIT / KIL
             Id cond = GetPred(guard & 7, guard & 8);
             Id body = b_.NewId();
             merge = b_.NewId();
@@ -1351,6 +1461,7 @@ private:
             if (!terminated) b_.Op(SpvOpBranch, {merge});
             b_.Label(merge);
             predicated_ = false;
+            ClearValueCache();
         }
         return false;
     }
@@ -1778,6 +1889,7 @@ private:
     uint32_t skip_until_ = 0;
     Id local_ = 0;  // local memory (STL/LDL)
     Known known_[256];
+    // (Caches, open predicated block and branch targets are declared next to the code that uses them.)
 };
 
 }  // namespace

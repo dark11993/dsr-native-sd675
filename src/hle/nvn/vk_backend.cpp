@@ -573,6 +573,10 @@ struct Image {
     VkFormatFeatureFlags features = 0;
     bool written = false;  // has the GPU (or an upload) put anything in it
     bool cstore_open = false;  // colour_store diagnostics: a pass stored this image and nothing has used it since
+    // Learned colour store elision: the colour pass this image's last store belonged to (0 = none pending) and
+    // whether that pass dropped its store (predicted unread). Validated at the image's next use like depth_discard.
+    uint64_t cstore_key = 0;
+    bool cstore_dropped = false;
     bool uploaded = false;
     bool icon_atlas = false;   // the game's button-icon atlas (SetButtonIcons)
     uint32_t icon_gen = 0;     // g_icons_gen when it was last uploaded
@@ -776,15 +780,32 @@ public:
                 case CmdType::CallList:
                     if (c.obj && depth < 8) ExecuteCommands(*static_cast<const CmdList*>(c.obj.get()), depth + 1);
                     break;
-                case CmdType::SetRenderTargets:
+                case CmdType::SetRenderTargets: {
+                    const std::vector<TexRef>* rts = c.rts ? c.rts.get() : nullptr;
+                    bool same = st_.num_rt == c.num_rt && st_.rts.size() == (rts ? rts->size() : size_t(0));
+                    if (same && rts)
+                        for (size_t i = 0; i < rts->size(); i++)
+                            if (st_.rts[i] != (*rts)[i]) {
+                                same = false;
+                                break;
+                            }
+                    if (same && !capture_active_) break;  // state-hash dedup: identical render targets already set
                     if (capture_active_) CaptureEndOfPass();
                     st_.num_rt = c.num_rt;
-                    st_.rts = c.rts ? *c.rts : std::vector<TexRef>{};
+                    if (rts) {
+                        if (st_.rts.size() == rts->size())
+                            for (size_t i = 0; i < rts->size(); i++) st_.rts[i] = (*rts)[i];
+                        else
+                            st_.rts = *rts;
+                    } else {
+                        st_.rts.clear();
+                    }
                     for (size_t i = 0; i < st_.rts.size(); i++)
                         if (st_.rts[i].valid && IsWatchedTexture(st_.rts[i].addr) && watch_logs_++ < 40)
                             LOGI(kTag, "face texture diagnostics: @%llx set as render target %zu (list %llu)",
                                  (unsigned long long)st_.rts[i].addr, i, (unsigned long long)list_counter_);
                     break;
+                }
                 case CmdType::ClearColor:
                     if (c.mask == 0 || c.index < 0 || c.index >= st_.num_rt) break;
                     if (Image* img = GetImage(st_.rts[c.index], false)) {
@@ -802,15 +823,24 @@ public:
                                 Rec([ca, rect](VkCommandBuffer cb) { vkCmdClearAttachments(cb, 1, &ca, 1, &rect); });
                                 clears_in_pass_++;
                             } else {
-                                if (InOpenPass(img)) EndRendering();  // draws after the clear must see it
-                                if (img->clear_pending) FlushClear(*img);
-                                img->clear_pending = true;
-                                img->clear_value = v;
-                                img->clear_aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-                                img->clear_layer = layer;
-                                img->clear_level = level;
-                                clears_deferred_++;
-                                EarlyClear(img);
+                                const bool same_pending =
+                                    img->clear_pending && img->clear_layer == layer && img->clear_level == level &&
+                                    img->clear_aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+                                    memcmp(img->clear_value.color.uint32, v.color.uint32,
+                                           sizeof(v.color.uint32)) == 0;
+                                if (same_pending) {
+                                    clears_deduped_++;  // the identical clear is still pending: nothing to do
+                                } else {
+                                    if (InOpenPass(img)) EndRendering();  // draws after the clear must see it
+                                    if (img->clear_pending) FlushClear(*img);
+                                    img->clear_pending = true;
+                                    img->clear_value = v;
+                                    img->clear_aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+                                    img->clear_layer = layer;
+                                    img->clear_level = level;
+                                    clears_deferred_++;
+                                    EarlyClear(img);
+                                }
                             }
                             img->written = true;
                             img->cpu_source = false;
@@ -900,22 +930,35 @@ public:
                     }
                     break;
                 }
-                case CmdType::BindVertexAttribs:
-                    {
-                        const auto v = Items<VertexAttribObj>(c);
+                case CmdType::BindVertexAttribs: {
+                    const auto v = Items<VertexAttribObj>(c);
+                    bool same = st_.attribs.size() == v.size();
+                    for (size_t i = 0; same && i < v.size(); i++) same = st_.attribs[i] == v[i];
+                    if (same) break;
+                    if (st_.attribs.size() == v.size())
+                        for (size_t i = 0; i < v.size(); i++) st_.attribs[i] = v[i];
+                    else
                         st_.attribs.assign(v.begin(), v.end());
-                    }
                     break;
-                case CmdType::BindVertexStreams:
-                    {
-                        const auto v = Items<VertexStreamObj>(c);
+                }
+                case CmdType::BindVertexStreams: {
+                    const auto v = Items<VertexStreamObj>(c);
+                    bool same = st_.streams.size() == v.size();
+                    for (size_t i = 0; same && i < v.size(); i++) same = st_.streams[i] == v[i];
+                    if (same) break;
+                    if (st_.streams.size() == v.size())
+                        for (size_t i = 0; i < v.size(); i++) st_.streams[i] = v[i];
+                    else
                         st_.streams.assign(v.begin(), v.end());
-                    }
                     break;
+                }
                 case CmdType::BindVertexBuffers: {
                     const auto v = Items<BufferRange>(c);
-                    for (size_t i = 0; i < v.size(); i++)
-                        if (c.index + i < 16) st_.vertex_buffers[c.index + i] = v[i];
+                    for (size_t i = 0; i < v.size(); i++) {
+                        if (c.index + i >= 16) break;
+                        BufferRange& dst = st_.vertex_buffers[c.index + i];
+                        if (dst != v[i]) dst = v[i];
+                    }
                     break;
                 }
                 case CmdType::BindUniformBuffers: {
@@ -923,15 +966,21 @@ public:
                     const auto v = Items<BufferRange>(c);
                     for (size_t i = 0; i < v.size(); i++) {
                         const size_t idx = size_t(c.index) + i;
-                        if (idx < 18) st_.uniforms[c.stage][idx] = v[i];
+                        if (idx >= 18) break;
+                        BufferRange& dst = st_.uniforms[c.stage][idx];
+                        if (dst != v[i]) dst = v[i];
                     }
                     break;
                 }
                 case CmdType::BindTextures: {
                     if (c.stage < 0 || c.stage > 1) break;
                     const auto v = Items<BoundTexture>(c);
-                    for (size_t i = 0; i < v.size(); i++)
-                        if (c.index + i < 32) st_.textures[c.stage][c.index + i] = v[i];
+                    for (size_t i = 0; i < v.size(); i++) {
+                        const size_t idx = size_t(c.index) + i;
+                        if (idx >= 32) break;
+                        BoundTexture& dst = st_.textures[c.stage][idx];
+                        if (dst != v[i]) dst = v[i];
+                    }
                     break;
                 }
                 case CmdType::BindImages: {
@@ -939,7 +988,9 @@ public:
                     const auto v = Items<TexRef>(c);
                     for (size_t i = 0; i < v.size(); i++) {
                         if (c.index + i >= 8) break;
-                        st_.images[c.stage][c.index + i] = v[i];
+                        TexRef& dst = st_.images[c.stage][c.index + i];
+                        if (dst == v[i]) continue;
+                        dst = v[i];
                         if (image_binds_logged_ < 6 && v[i].valid) {
                             image_binds_logged_++;
                             LOGI(kTag, "image bound: stage %d slot %zu, %dx%dx%d format %d", c.stage, c.index + i,
@@ -950,43 +1001,68 @@ public:
                 }
                 case CmdType::BindBlend: {
                     const BlendStateObj b = One<BlendStateObj>(c);
-                    if (b.target >= 0 && b.target < 8) st_.blend[b.target] = b;
+                    if (b.target >= 0 && b.target < 8 && st_.blend[b.target] != b) st_.blend[b.target] = b;
                     break;
                 }
-                case CmdType::BindColor: st_.color = One<ColorStateObj>(c); break;
-                case CmdType::BindChannelMask:
-                    st_.channel = One<ChannelMaskStateObj>(c);
+                case CmdType::BindColor: {
+                    const ColorStateObj v = One<ColorStateObj>(c);
+                    if (st_.color != v) st_.color = v;
                     break;
-                case CmdType::BindDepthStencil:
-                    st_.depth = One<DepthStencilStateObj>(c);
+                }
+                case CmdType::BindChannelMask: {
+                    const ChannelMaskStateObj v = One<ChannelMaskStateObj>(c);
+                    if (st_.channel != v) st_.channel = v;
                     break;
-                case CmdType::BindPolygon: st_.polygon = One<PolygonStateObj>(c); break;
-                case CmdType::BindMultisample:
-                    st_.multisample = One<MultisampleStateObj>(c);
+                }
+                case CmdType::BindDepthStencil: {
+                    const DepthStencilStateObj v = One<DepthStencilStateObj>(c);
+                    if (st_.depth != v) st_.depth = v;
                     break;
+                }
+                case CmdType::BindPolygon: {
+                    const PolygonStateObj v = One<PolygonStateObj>(c);
+                    if (st_.polygon != v) st_.polygon = v;
+                    break;
+                }
+                case CmdType::BindMultisample: {
+                    const MultisampleStateObj v = One<MultisampleStateObj>(c);
+                    if (st_.multisample != v) st_.multisample = v;
+                    break;
+                }
                 case CmdType::SetViewport:
+                    if (st_.viewport_set && memcmp(st_.viewport, c.f, sizeof(st_.viewport)) == 0) break;
                     memcpy(st_.viewport, c.f, sizeof(st_.viewport));
                     st_.viewport_set = true;
                     break;
                 case CmdType::SetScissor:
+                    if (st_.scissor_set && memcmp(st_.scissor, c.f, sizeof(st_.scissor)) == 0) break;
                     memcpy(st_.scissor, c.f, sizeof(st_.scissor));
                     st_.scissor_set = true;
                     break;
                 case CmdType::SetDepthRange:
+                    if (memcmp(st_.depth_range, c.f, sizeof(st_.depth_range)) == 0) break;
                     st_.depth_range[0] = c.f[0];
                     st_.depth_range[1] = c.f[1];
                     break;
                 case CmdType::SetSamplerPool:
-                    if (st_.sampler_pool != c.src_addr) handle_memo_list_ = ~0ull;  // memo: other pool's samplers
-                    st_.sampler_pool = c.src_addr;
+                    if (st_.sampler_pool != c.src_addr) {
+                        handle_memo_list_ = ~0ull;  // memo: other pool's samplers
+                        st_.sampler_pool = c.src_addr;
+                    }
                     break;
                 case CmdType::SetPolygonOffset:
+                    if (memcmp(st_.poly_offset, c.f, sizeof(st_.poly_offset)) == 0) break;
                     st_.poly_offset[0] = c.f[0];
                     st_.poly_offset[1] = c.f[1];
                     st_.poly_offset[2] = c.f[2];
                     break;
-                case CmdType::SetAlphaRef: st_.alpha_ref = c.f[0]; break;
-                case CmdType::SetBlendColor: memcpy(st_.blend_color, c.f, sizeof(st_.blend_color)); break;
+                case CmdType::SetAlphaRef:
+                    if (memcmp(&st_.alpha_ref, &c.f[0], sizeof(st_.alpha_ref)) != 0) st_.alpha_ref = c.f[0];
+                    break;
+                case CmdType::SetBlendColor:
+                    if (memcmp(st_.blend_color, c.f, sizeof(st_.blend_color)) != 0)
+                        memcpy(st_.blend_color, c.f, sizeof(st_.blend_color));
+                    break;
                 case CmdType::SetStencil:
                     for (int face = 0; face < 2; face++) {
                         if (!(c.stage & (1 << face))) continue;
@@ -1732,6 +1808,8 @@ public:
         marker_follow_ = 99;
         depth_pass_ord_.clear();
         depth_pass_seg_.clear();
+        color_pass_ord_.clear();
+        color_pass_seg_.clear();
         present_count_++;
         frame_world_draws_ = 0;
         hud_prev_group_ = -1;
@@ -1908,10 +1986,9 @@ public:
         const int reason = LostReason();
         auto wait_for = [&](auto&& done, int ms) {
             const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
-            for (int i = 0; !done(); i++) {
+            while (!done()) {
                 if (std::chrono::steady_clock::now() > until) return false;
-                if ((i & 255) == 255) std::this_thread::sleep_for(std::chrono::microseconds(200));
-                else std::this_thread::yield();
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
             }
             return true;
         };
@@ -2146,6 +2223,7 @@ private:
         // Hash tables only drop their entries on Clear(): new ones at the default size.
         geo_ = decltype(geo_){};
         stream_cache_ = decltype(stream_cache_){};
+        upload_dirty_ranges_.clear();
         pipelines_fast_ = decltype(pipelines_fast_){};
         shaders_fast_ = decltype(shaders_fast_){};
         samplers_fast_ = decltype(samplers_fast_){};
@@ -3617,7 +3695,7 @@ private:
     std::atomic<bool> cache_saving_{false};
     // The cache was keyed on the build id, so every update threw the translated shaders away and the next start skipped
     // its pipeline preload (831 skipped). Bump this when src/hle/nvn/shader/ changes what it produces.
-    static constexpr const char* kShaderCacheVersion = "tr-2026-12-a";
+    static constexpr const char* kShaderCacheVersion = "tr-2027-01-a";
     void OpenShaderCache() {
         const std::string& dir = dsr::GetRuntime().config.cache_dir;
         static bool logged = false;
@@ -3694,6 +3772,7 @@ private:
     void ResetTransient() {
         stream_off_ = kMaxUniformRange;  // [0, 64K) is the zero buffer
         stream_cache_.Clear();
+        upload_dirty_ranges_.clear();
         Rec([this, i = slot_](VkCommandBuffer) {
             Slot& sl = slots_[i];
             rec_slot_ = i;
@@ -5405,6 +5484,10 @@ private:
     std::atomic<bool> rec_busy_{false};
     std::mutex rec_mutex_;
     std::condition_variable rec_cv_;
+    // Completion waits (Drain / WaitSubmitted): the recorder notifies under this mutex instead of the render
+    // thread spinning on the atomics (thermal-safe pacing: no busy waits on either core).
+    std::mutex rec_done_mutex_;
+    std::condition_variable rec_done_cv_;
     bool rec_started_ = false;
     std::atomic<uint64_t> rec_ns_{0};  // recorder busy time
     double drain_ms_ = 0;              // render thread waiting for the recorder
@@ -5422,45 +5505,26 @@ private:
             else
                 KeepOffSlowCores();
             dsr::platform::PerfHintThread("recorder thread");
-            // How long to wait awake for the next batch before sleeping: adapts to how often that wait pays off.
-            // A fixed 250 us wait caught few batches (they come every ~0.8 ms on average, an AYN Thor log: 12600
-            // batches per 10 s) and took ~1.5 s of CPU per 10 s, a third of it reading the clock.
-            // dual_fast_tuning: a shorter busy-wait (it would otherwise burn up to 200 us of a fast core per batch).
-            const int spin_cap = dsr::platform::DualFastTuning() ? 80 : 200;
-            int spin_us = 60, misses = 0;
+            // Sleep on the condition variable between batches: the previous adaptive busy-wait (60-200 us per
+            // batch) kept a fast core awake for nothing and added heat to the frame budget. Publish/MaybePublish
+            // wake us eagerly when there is work or a submission waits.
             for (;;) {
-                if (rec_queued_.load(std::memory_order_acquire) == 0) {
-                    const auto spin_until = std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
-                    bool caught = false;
-                    for (int i = 1;; i++) {
-                        if (rec_queued_.load(std::memory_order_acquire) != 0) {
-                            caught = true;
-                            break;
-                        }
-                        if ((i & 1023) == 0 && std::chrono::steady_clock::now() > spin_until) break;
-                        CpuRelax();
-                    }
-                    if (caught) {
-                        misses = 0;
-                        spin_us = std::min(spin_us + 20, spin_cap);
-                    } else if (++misses >= 4) {
-                        misses = 0;
-                        spin_us = std::max(spin_us / 2, 15);
-                    }
-                }
                 if (rec_queue_.Empty()) {
                     // Announced before the last look at the queue (both sides use sequentially consistent
                     // operations): a batch published after that look sees the flag and wakes us.
                     std::unique_lock<std::mutex> lk(rec_mutex_);
                     rec_sleeping_.store(true, std::memory_order_seq_cst);
                     std::atomic_thread_fence(std::memory_order_seq_cst);
-                    rec_cv_.wait(lk, [&] { return !rec_queue_.Empty() || quit_.load(); });
+                    if (rec_queue_.Empty() && !quit_.load()) rec_cv_.wait(lk, [&] { return !rec_queue_.Empty() || quit_.load(); });
                     rec_sleeping_.store(false, std::memory_order_relaxed);
                     if (rec_queue_.Empty()) return;  // Abandon
                 }
                 OpBatch* b = rec_queue_.Pop();
-                rec_busy_.store(true, std::memory_order_relaxed);
-                rec_queued_.fetch_sub(1, std::memory_order_release);  // publishes rec_busy_ = true
+                {
+                    std::lock_guard<std::mutex> lk(rec_done_mutex_);
+                    rec_busy_.store(true, std::memory_order_relaxed);
+                    rec_queued_.fetch_sub(1, std::memory_order_release);  // publishes rec_busy_ = true
+                }
                 const auto t0 = std::chrono::steady_clock::now();
                 RunBatch(*b);
                 rec_ns_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -5468,7 +5532,11 @@ private:
                 b->used = 0;
                 b->ops = 0;
                 if (!rec_free_.Push(b)) delete b;
-                rec_busy_.store(false, std::memory_order_release);  // Drain() sees everything recorded so far
+                {
+                    std::lock_guard<std::mutex> lk(rec_done_mutex_);
+                    rec_busy_.store(false, std::memory_order_release);  // Drain() sees everything recorded so far
+                }
+                rec_done_cv_.notify_all();
             }
         }).detach();
         LOGI(kTag, "recorder thread on: draws are prepared on the render thread and recorded on a second thread");
@@ -5510,7 +5578,8 @@ private:
     void Publish(bool eager = true) {
         if (rec_batch_ && rec_batch_->ops) {
             rec_queued_.fetch_add(1, std::memory_order_release);  // before the push: Drain() never sees it idle early
-            while (!rec_queue_.Push(rec_batch_)) CpuRelax();     // 1024 batches behind: wait for the recorder
+            while (!rec_queue_.Push(rec_batch_))  // 1024 batches behind: wait for the recorder without spinning
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
             rec_batch_ = nullptr;
             rec_batches_++;
         }
@@ -5537,17 +5606,11 @@ private:
             return rec_queued_.load(std::memory_order_acquire) == 0 && !rec_busy_.load(std::memory_order_acquire);
         };
         if (idle()) return;
-        // The wait is short (the end of the recorder's last batch): spin, so neither thread is put to sleep.
+        // The wait is short (the end of the recorder's last batch): sleep on its completion condition instead of
+        // spinning on the render core (the recorder notifies after every batch).
         MsTimer t(drain_ms_);
-        for (int i = 0; !idle(); i++) {
-            if ((i & 1023) == 1023) std::this_thread::yield();
-            else CpuRelax();
-        }
-    }
-    static void CpuRelax() {
-#if defined(__aarch64__)
-        asm volatile("yield" ::: "memory");
-#endif
+        std::unique_lock<std::mutex> lk(rec_done_mutex_);
+        rec_done_cv_.wait(lk, idle);
     }
     // The recorder runs on the performance cores: on the efficiency cores the driver's recording is several
     // times slower, and the render thread would wait for it at every submit.
@@ -5877,10 +5940,11 @@ private:
     }
     // Recorder: ends slot i's command buffer and submits it (its fence always gets signalled).
     void WaitCopiesRecorder(uint64_t target) {
-        for (int i = 0; copy_batches_done_.load(std::memory_order_acquire) < target; i++) {
-            if ((i & 1023) == 1023) std::this_thread::yield();
-            else CpuRelax();
-        }
+        if (copy_batches_done_.load(std::memory_order_acquire) >= target) return;
+        std::unique_lock<std::mutex> lk(copy_mutex_);
+        copy_done_cv_.wait(lk, [&] {
+            return copy_batches_done_.load(std::memory_order_acquire) >= target || quit_.load();
+        });
     }
     void SubmitSlot(int i, VkSemaphore wait, VkSemaphore signal) {
         Slot& sl = slots_[i];
@@ -5920,7 +5984,11 @@ private:
             }
             vkQueueSubmit(queue_, 0, nullptr, sl.fence);  // the render thread waits on this fence
         }
-        sl.submits_done.fetch_add(1, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(rec_done_mutex_);
+            sl.submits_done.fetch_add(1, std::memory_order_release);
+        }
+        rec_done_cv_.notify_all();
     }
     // A slot's fence may be waited on once the recorder has submitted it (a fence must not be used by two
     // threads at once).
@@ -5928,10 +5996,10 @@ private:
         if (sl.submits_done.load(std::memory_order_acquire) == sl.submits_queued) return;
         Publish();
         MsTimer t(drain_ms_);
-        for (int i = 0; sl.submits_done.load(std::memory_order_acquire) != sl.submits_queued; i++) {
-            if ((i & 1023) == 1023) std::this_thread::yield();
-            else CpuRelax();
-        }
+        std::unique_lock<std::mutex> lk(rec_done_mutex_);
+        rec_done_cv_.wait(lk, [&] {
+            return sl.submits_done.load(std::memory_order_acquire) == sl.submits_queued;
+        });
     }
     void UseSlot(int i) {
         slot_ = i;
@@ -6182,6 +6250,8 @@ private:
         // Sampled, copied, cleared by a command...: anything but a pass on it reads (or may read) the depth left.
         if (img.store_key && to != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL && !img.clear_pending)
             DepthStoreUsed(img, true);
+        if (img.cstore_key && to != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL && !img.clear_pending)
+            ColourStoreUsed(img, true);
         if (img.clear_pending) FlushClear(img);
         if (img.cstore_open && to != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) img.cstore_open = false;  // used
         if (img.layout == to) return;
@@ -6211,6 +6281,9 @@ private:
                                  0, nullptr, 0, nullptr, 1, &b);
         });
         img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        // Do not resolve the learned colour-store prediction here: PassEndBarrier only makes the target readable
+        // (it reads nothing). The next pass's loadOp, sampling path or Transition() validates it, so mali_barriers
+        // does not turn every pass into a "needed" store.
         img.cstore_open = false;  // readable without a Transition(): counted as used
         img.attach_unsynced = false;
         img.frag_only_sync = true;
@@ -6244,6 +6317,8 @@ private:
         // pass left without reading it (the game clears its main depth buffer this way about once a frame).
         if (img.store_key)
             DepthStoreUsed(img, !(img.clear_aspect == img.aspect && img.levels == 1 && img.layers == 1));
+        if (img.cstore_key)
+            ColourStoreUsed(img, !(img.clear_aspect == img.aspect && img.levels == 1 && img.layers == 1));
         if (img.clear_aspect == img.aspect && img.levels == 1 && img.layers == 1) ColourStoreWholeClear(img);
         img.clear_pending = false;
         // Predicts the next clear of this image: done early (EarlyClear) only if this one cost a pass. A clear done
@@ -6302,8 +6377,8 @@ private:
         early_clears_.clear();
     }
     std::map<std::string, uint64_t> separate_clears_;  // clears not done as a pass load, by image and why (log)
-    uint64_t clears_deferred_ = 0, clears_flushed_ = 0, clears_in_pass_ = 0, pass_barriers_ = 0, lrz_touches_ = 0,
-             shader_depth_draws_ = 0;
+    uint64_t clears_deferred_ = 0, clears_flushed_ = 0, clears_in_pass_ = 0, clears_deduped_ = 0, pass_barriers_ = 0,
+             lrz_touches_ = 0, shader_depth_draws_ = 0;
     // The render pass currently open: its colour images (and subresources) and depth image.
     Image* pass_colors_[8] = {};
     std::pair<int, int> pass_color_sub_[8] = {};
@@ -6366,15 +6441,23 @@ private:
                 Rec([ca, rect](VkCommandBuffer cb) { vkCmdClearAttachments(cb, 1, &ca, 1, &rect); });
                 clears_in_pass_++;
             } else {
-                if (InOpenPass(img)) EndRendering();
-                if (img->clear_pending) FlushClear(*img);
-                img->clear_pending = true;
-                img->clear_value = v;
-                img->clear_aspect = a;
-                img->clear_layer = rr.layer;
-                img->clear_level = rr.level;
-                clears_deferred_++;
-                EarlyClear(img);
+                const bool same_pending =
+                    img->clear_pending && img->clear_layer == rr.layer && img->clear_level == rr.level &&
+                    img->clear_aspect == a && img->clear_value.depthStencil.depth == v.depthStencil.depth &&
+                    img->clear_value.depthStencil.stencil == v.depthStencil.stencil;
+                if (same_pending) {
+                    clears_deduped_++;
+                } else {
+                    if (InOpenPass(img)) EndRendering();
+                    if (img->clear_pending) FlushClear(*img);
+                    img->clear_pending = true;
+                    img->clear_value = v;
+                    img->clear_aspect = a;
+                    img->clear_layer = rr.layer;
+                    img->clear_level = rr.level;
+                    clears_deferred_++;
+                    EarlyClear(img);
+                }
             }
             img->written = true;
             img->cpu_source = false;
@@ -6891,9 +6974,69 @@ private:
         c.cstore_open = true;
     }
     void ColourStoreWholeClear(Image& c) {
+        // The learned tracker is resolved by FlushClear (ColourStoreUsed); this is the diagnostic counter only.
         if (!c.cstore_open) return;
         if (ColourStoreStat* st = ColourStat(c)) st->unread++;
         c.cstore_open = false;
+    }
+    // ---- learned colour store elision ---------------------------------------------------------------------------
+    // Mirrors DepthSlot for colour targets: passes that render bloom/depth-of-field/downscales into intermediate
+    // targets whose next use clears or fully overwrites them (loadOp DONT_CARE/CLEAR from pass coverage) are
+    // found automatically. Per (image, pass index this frame, split segment) slot, 30 consecutive frames of unread
+    // stores switch the storeOp to DONT_CARE; a slot that is read anyway stores again (and after 4 misses never
+    // drops). This elides GMEM->system-memory resolves on Adreno/Mali without touching present or exported targets.
+    struct ColourSlot {
+        uint32_t unneeded_run = 0;
+        uint32_t misses = 0;
+        bool never = false;
+    };
+    std::unordered_map<uint64_t, ColourSlot> colour_slots_;
+    std::unordered_map<uint64_t, uint32_t> color_pass_ord_;
+    std::unordered_map<uint64_t, uint32_t> color_pass_seg_;
+    uint64_t colour_stores_ = 0, colour_unneeded_ = 0, colour_dropped_ = 0, colour_mispredicted_ = 0;
+    void ColourStoreUsed(Image& img, bool needed) {
+        if (!img.cstore_key) return;
+        ColourSlot& sl = colour_slots_[img.cstore_key];
+        if (needed) {
+            if (img.cstore_dropped) {
+                colour_mispredicted_++;
+                sl.never = ++sl.misses >= 4;
+                LOGW(kTag, "colour store elision: the colour of a %dx%d pass was not stored but then read: that pass "
+                           "stores it %s", img.width, img.height, sl.never ? "from now on" : "again for a while");
+            }
+            sl.unneeded_run = 0;
+        } else {
+            if (sl.unneeded_run < 1000000) sl.unneeded_run++;
+            colour_unneeded_++;
+        }
+        img.cstore_key = 0;
+        img.cstore_dropped = false;
+    }
+    VkAttachmentStoreOp ColourStoreOp(Image& c) {
+        uint32_t& n = color_pass_ord_[c.serial];
+        uint32_t& seg = color_pass_seg_[c.serial];
+        if (begin_resumed_ && n) {
+            seg = std::min<uint32_t>(seg + 1, 255);
+        } else {
+            n++;
+            seg = 0;
+        }
+        const uint32_t ord = std::min<uint32_t>(n - 1, 255);
+        const uint64_t key = ((c.serial << 16) | (uint64_t(ord) << 8) | seg) + 1;
+        c.cstore_key = key;
+        c.cstore_dropped = false;
+        colour_stores_++;
+        // Only whole single-layer, single-level 2D colour images: partial / layered / 3D targets and views that write
+        // one slice keep storing conservatively (a dropped store of a subresource could be read through another path).
+        if (capture_active_ || c.type != VK_IMAGE_TYPE_2D || c.layers != 1 || c.levels != 1 || c.depth != 1 ||
+            c.aspect != VK_IMAGE_ASPECT_COLOR_BIT)
+            return VK_ATTACHMENT_STORE_OP_STORE;
+        auto it = colour_slots_.find(key);
+        if (it == colour_slots_.end() || it->second.never || it->second.unneeded_run < (30u << (2 * it->second.misses)))
+            return VK_ATTACHMENT_STORE_OP_STORE;
+        c.cstore_dropped = true;
+        colour_dropped_++;
+        return VK_ATTACHMENT_STORE_OP_DONT_CARE;
     }
     // Barrier audit (ab_log = 1): barriers from Transition() and separate clears, by image size, format and layout
     // change. Fixed table: nothing is allocated or formatted until the 10 s log.
@@ -6935,6 +7078,14 @@ private:
         barrier_stat_lost_ = 0;
     }
     void LogColourStores() {
+        if (colour_stores_ || colour_dropped_ || colour_mispredicted_) {
+            if (dsr::GetRuntime().config.ab_log || colour_dropped_ || colour_mispredicted_)
+                LOGI(kTag, "colour store elision: %llu colour stores, %llu unread, %llu dropped (DONT_CARE), %llu mispredicted",
+                     (unsigned long long)colour_stores_, (unsigned long long)colour_unneeded_,
+                     (unsigned long long)colour_dropped_, (unsigned long long)colour_mispredicted_);
+            if (colour_slots_.size() > 4096) colour_slots_.clear();  // images come and go (areas)
+            colour_stores_ = colour_unneeded_ = colour_dropped_ = colour_mispredicted_ = 0;
+        }
         // MB at 4 bytes per texel (an estimate for other formats).
         const auto mb = [](const ColourStoreStat& e, uint64_t n) { return double(e.w) * e.h * 4.0 * double(n) / (1024.0 * 1024.0); };
         std::sort(colour_stats_, colour_stats_ + colour_stat_n_, [&](const ColourStoreStat& a, const ColourStoreStat& b) {
@@ -7136,7 +7287,9 @@ private:
                     a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
                     a.clearValue = c->clear_value;
                 }
-                a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                // Validate the previous colour pass's store against this pass's load, then decide this pass's store.
+                if (c->cstore_key) ColourStoreUsed(*c, a.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
+                a.storeOp = ColourStoreOp(*c);
                 ColourStoreBegin(*c, a.loadOp);
                 c->attach_unsynced = true;
                 c->attach_gen++;
@@ -8135,6 +8288,7 @@ private:
                     if (copy) img = copy;
                 }
                 if (img->store_key) DepthStoreUsed(*img, true);  // read as a texture
+                if (img->cstore_key) ColourStoreUsed(*img, true);  // read as a texture
                 if (depth == img) {
                     // Sampling the bound depth buffer (soft particles, fog): read a snapshot copy instead.
                     img = DepthSnapshot(*depth, st_.rts[size_t(st_.num_rt)]);
@@ -10005,6 +10159,7 @@ private:
     uint64_t prehash_generation_ = 0;     // under prehash_mutex_
     std::mutex prehash_mutex_;
     std::condition_variable prehash_cv_;
+    std::condition_variable prehash_idle_cv_;
     bool prehash_started_ = false;
     std::vector<uint64_t> geo_used_prev_, geo_used_now_;
     uint64_t prehash_used_ = 0, prehash_inline_ = 0, stat_lists_ = 0;
@@ -10018,18 +10173,25 @@ private:
                 prehash_cv_.wait(lk, [&] { return prehash_generation_ != seen || quit_.load(); });
                 if (quit_.load()) return;  // Abandon
                 seen = prehash_generation_;
+                // Counted while holding the lock so StartPrehash cannot reuse the job array under a worker that
+                // has woken for the previous generation but has not yet started hashing.
+                prehash_active_.fetch_add(1, std::memory_order_release);
             }
-            prehash_active_.fetch_add(1);
             for (;;) {
                 const size_t i = prehash_next_.fetch_add(1);
-                if (i >= prehash_count_.load()) break;
+                if (i >= prehash_count_.load(std::memory_order_acquire)) break;
                 PrehashJob& j = prehash_jobs_[i];
                 j.hash = GuestRangeValid(uint64_t(uintptr_t(j.src)), j.size) ? GeoHash(j.src, j.size) : 0;
                 prehash_bytes_.fetch_add(j.size, std::memory_order_relaxed);
                 prehash_total_.fetch_add(j.size, std::memory_order_relaxed);
                 j.done.store(true, std::memory_order_release);
             }
-            prehash_active_.fetch_sub(1);
+            bool last;
+            {
+                std::lock_guard<std::mutex> lk(prehash_mutex_);
+                last = prehash_active_.fetch_sub(1, std::memory_order_acq_rel) == 1;
+            }
+            if (last) prehash_idle_cv_.notify_all();
         }
     }
     // At the start of a list (render thread): queue the ranges the previous list used.
@@ -10047,9 +10209,16 @@ private:
                     PrehashWorker();
                 }).detach();
         }
-        // Stop the previous generation: no new jobs are taken, and the ones being hashed finish.
+        // Stop the previous generation: no new jobs are taken, and the ones being hashed finish. The mutex stays
+        // held from stopping workers through publishing the next generation, so a worker woken for the previous
+        // generation cannot start reading the job array while it is rebuilt (or reallocated).
+        std::unique_lock<std::mutex> lk(prehash_mutex_);
         prehash_next_.store(kNoMoreJobs);
-        while (prehash_active_.load() != 0) std::this_thread::yield();
+        if (prehash_active_.load(std::memory_order_acquire) != 0) {
+            prehash_idle_cv_.wait(lk, [&] {
+                return prehash_active_.load(std::memory_order_acquire) == 0 || quit_.load();
+            });
+        }
         geo_used_prev_.swap(geo_used_now_);
         geo_used_now_.clear();
         prehash_index_.Clear();
@@ -10072,10 +10241,8 @@ private:
         }
         prehash_count_.store(count);
         prehash_next_.store(0);
-        {
-            std::lock_guard<std::mutex> lk(prehash_mutex_);
-            prehash_generation_++;
-        }
+        prehash_generation_++;
+        lk.unlock();
         prehash_cv_.notify_all();
     }
     FlatMap<GeoEntry> geo_;
@@ -10087,7 +10254,13 @@ private:
     uint64_t list_b2b_copies_ = 0, list_updates_ = 0;
     uintptr_t geo_lo_ = UINTPTR_MAX, geo_hi_ = 0;  // span of the geometry checked under the current token
     void MemoryWrittenInList(uint64_t addr, uint64_t size) {
-        stream_cache_.Clear();
+        // Dirty-range dedup: uploads whose source does not overlap the written range stay valid; UploadCached()
+        // checks the ranges recorded since each entry was inserted. A long list of updates falls back to a clear.
+        upload_dirty_ranges_.push_back({addr, addr + size});
+        if (upload_dirty_ranges_.size() >= 512) {
+            stream_cache_.Clear();
+            upload_dirty_ranges_.clear();
+        }
         index_memo_.Clear();
         if (addr < geo_hi_ && addr + size > geo_lo_) {
             geo_token_++;
@@ -10441,6 +10614,7 @@ private:
     uint64_t deferred_bytes_ = 0, deferred_copies_ = 0;
     std::mutex copy_mutex_;
     std::condition_variable copy_cv_;
+    std::condition_variable copy_done_cv_;
     std::deque<std::vector<PendingCopy>> copy_queue_;  // under copy_mutex_
     std::vector<std::vector<PendingCopy>> copy_free_;  // spent batches (their capacity is reused)
     uint64_t copy_batches_queued_ = 0;                 // render thread
@@ -10463,8 +10637,9 @@ private:
             {
                 std::lock_guard<std::mutex> lk(copy_mutex_);
                 copy_free_.push_back(std::move(batch));
+                copy_batches_done_.fetch_add(1, std::memory_order_release);
             }
-            copy_batches_done_.fetch_add(1, std::memory_order_release);
+            copy_done_cv_.notify_all();
         }
     }
     void CopyOut(uint8_t* dst, const uint8_t* src, size_t size) {
@@ -10507,14 +10682,14 @@ private:
         copy_batches_queued_++;
         copy_cv_.notify_one();
     }
-    // Spins until the worker has done batch `target` (short: memcpy only).
+    // Sleeps until the worker has done batch `target` (short: memcpy only).
     void WaitCopies(uint64_t target) {
         if (copy_batches_done_.load(std::memory_order_acquire) >= target) return;
         MsTimer t(copy_wait_ms_);
-        for (int i = 0; copy_batches_done_.load(std::memory_order_acquire) < target; i++) {
-            if ((i & 1023) == 1023) std::this_thread::yield();
-            else CpuRelax();
-        }
+        std::unique_lock<std::mutex> lk(copy_mutex_);
+        copy_done_cv_.wait(lk, [&] {
+            return copy_batches_done_.load(std::memory_order_acquire) >= target || quit_.load();
+        });
     }
     double copy_wait_ms_ = 0;
     // Before the render thread writes game memory, and at the end of a list: every queued copy is done.
@@ -10522,18 +10697,42 @@ private:
         EmitPendingCopies();
         WaitCopies(copy_batches_queued_);
     }
+    // A cached in-list upload: its stream offset and the guest range it was copied from. `epoch` is the number of
+    // dirty ranges recorded when it was inserted; only later dirty ranges can have changed its bytes.
+    struct StreamUpload {
+        VkDeviceSize off = 0;
+        const uint8_t* src = nullptr;
+        size_t size = 0;
+        uint32_t epoch = 0;
+    };
+    std::vector<std::pair<uint64_t, uint64_t>> upload_dirty_ranges_;
     VkDeviceSize UploadCached(const uint8_t* src, size_t size, VkDeviceSize align) {
         const uint64_t key = (uint64_t(reinterpret_cast<uintptr_t>(src)) * 0x9E3779B97F4A7C15ull) ^ (uint64_t(size) << 1) ^ align;
-        if (const VkDeviceSize* hit = stream_cache_.Find(key)) {
-            upload_hits_++;
-            return *hit;
+        if (const StreamUpload* hit = stream_cache_.Find(key)) {
+            bool stale = false;
+            if (hit->epoch != upload_dirty_ranges_.size()) {
+                const uint64_t lo = uint64_t(reinterpret_cast<uintptr_t>(hit->src));
+                const uint64_t hi = lo + hit->size;
+                for (size_t i = hit->epoch; i < upload_dirty_ranges_.size(); i++) {
+                    const auto& r = upload_dirty_ranges_[i];
+                    if (lo < r.second && r.first < hi) {
+                        stale = true;
+                        break;
+                    }
+                }
+            }
+            if (!stale) {
+                const_cast<StreamUpload*>(hit)->epoch = uint32_t(upload_dirty_ranges_.size());
+                upload_hits_++;
+                return hit->off;
+            }
         }
         bool flushed = false;
         VkDeviceSize off = StreamAlloc(size, align, &flushed);
         if (off == VK_WHOLE_SIZE) return off;
         CopyOut(stream_ptr_ + off, src, size);
         upload_bytes_ += size;
-        stream_cache_.Insert(key, off);
+        stream_cache_.Insert(key, StreamUpload{off, src, size, uint32_t(upload_dirty_ranges_.size())});
         return off;
     }
 
@@ -10821,12 +11020,14 @@ private:
                  (unsigned long long)readbacks_done_);
             readbacks_recorded_ = readbacks_done_ = 0;
         }
-        LOGI(kTag, "clears: %llu done as render pass loads or deferred, %llu inside passes, %llu performed separately; "
-             "%llu barriers between passes reusing an attachment, %llu depth buffers refreshed for LRZ; %llu draws depth-tested "
-             "in the shader",
+        LOGI(kTag, "clears: %llu done as render pass loads or deferred, %llu inside passes, %llu performed separately, "
+             "%llu identical pending clears deduplicated; %llu barriers between passes reusing an attachment, %llu depth "
+             "buffers refreshed for LRZ; %llu draws depth-tested in the shader",
              (unsigned long long)clears_deferred_, (unsigned long long)clears_in_pass_, (unsigned long long)clears_flushed_,
-             (unsigned long long)pass_barriers_, (unsigned long long)lrz_touches_, (unsigned long long)shader_depth_draws_);
-        clears_deferred_ = clears_in_pass_ = clears_flushed_ = pass_barriers_ = lrz_touches_ = shader_depth_draws_ = 0;
+             (unsigned long long)clears_deduped_, (unsigned long long)pass_barriers_, (unsigned long long)lrz_touches_,
+             (unsigned long long)shader_depth_draws_);
+        clears_deferred_ = clears_in_pass_ = clears_flushed_ = clears_deduped_ = pass_barriers_ = lrz_touches_ =
+            shader_depth_draws_ = 0;
         if (late_depth_reads_ || late_depth_copies_)
             LOGI(kTag, "late_depth: %llu draws read the depth copied at a pass end, %llu copies made there",
                  (unsigned long long)late_depth_reads_, (unsigned long long)late_depth_copies_);
@@ -11164,7 +11365,7 @@ private:
     VkDeviceMemory stream_memory_ = VK_NULL_HANDLE;
     uint8_t* stream_ptr_ = nullptr;
     VkDeviceSize stream_off_ = 0, zero_offset_ = 0;
-    FlatMap<VkDeviceSize> stream_cache_;
+    FlatMap<StreamUpload> stream_cache_;
     uint64_t upload_hits_ = 0, upload_bytes_ = 0;
     uint64_t depth_gen_ = 0;
     // HUD box for other aspect ratios (see Draw): size, 0 = off.

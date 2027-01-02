@@ -779,45 +779,36 @@ void ApplyDeviceProfile(const std::string& path, dsr::RuntimeConfig* cfg, const 
         }
         if (text.find("device_profile_applied = sd675v9") == std::string::npos &&
             text.find("device_profile_applied = sd675") != std::string::npos) {
-            // v1 files also get v2's shadow change and v3's depth_discard / split_submit; v4: render scale 0.42, the
-            // quarter-size effect buffers not drawn, depth pre-pass kept (skip_prepass 0: no gain on Adreno).
+            // Migration is non-destructive: a key the file already names is the player's choice (settings menu,
+            // settings.txt or an A/B test) and is never overwritten. Only keys absent from the file get the preset,
+            // so editing one value back (or adding a test key) can never be undone by a later start.
+            auto migrate = [&](const char* key, const char* value) {
+                if (named.count(key)) return;
+                if (SaveSetting(path, key, value)) SetProfileValue(cfg, key, value);
+            };
+            // v1 files also get v2's shadow change; v3-v9 final values for the rest.
             const bool v1 = text.find("device_profile_applied = sd675\n") != std::string::npos;
-            const bool older = v1 || text.find("device_profile_applied = sd675v2") != std::string::npos;
-            if (v1 && SaveSetting(path, "shadow_quality", "0")) SetProfileValue(cfg, "shadow_quality", "0");
-            if (older)
-                for (const auto& kv : {std::pair<const char*, const char*>{"depth_discard", "1"}, {"split_submit", "0"}})
-                    if (SaveSetting(path, kv.first, kv.second)) SetProfileValue(cfg, kv.first, kv.second);
-            for (const auto& kv : {std::pair<const char*, const char*>{"render_scale", "0.42"},
-                                   {"skip_lowres_fx", "1"}, {"skip_prepass", "0"}})
-                if (SaveSetting(path, kv.first, kv.second)) SetProfileValue(cfg, kv.first, kv.second);
+            if (v1) migrate("shadow_quality", "0");
             // v5: depth_discard off again (it guessed wrong on a 136x76 pass, and a GPU fault came right after; the
             // bandwidth it saved was ~10 MB/s).
-            if (SaveSetting(path, "depth_discard", "0")) SetProfileValue(cfg, "depth_discard", "0");
-            // v6: render_scale 0.40 (the lowest allowed), split_submit 1 (a 753-draw single submission was the last
-            // thing before a GPU fault, twice with split_submit 0), fsr_half 0 (FP16 FSR drew red/green noise).
-            for (const auto& kv : {std::pair<const char*, const char*>{"render_scale", "0.40"},
-                                   {"split_submit", "1"}, {"fsr_half", "0"}})
-                if (SaveSetting(path, kv.first, kv.second)) SetProfileValue(cfg, kv.first, kv.second);
-            // v7: FSR 1 in full precision on (looks like native 544p; EASU ~4-5 ms + RCAS ~1 ms at 880x495), and the
-            // game renders at 0.36 (about 464x260) to pay for it: the 20 fps frame is 50 ms.
-            for (const auto& kv : {std::pair<const char*, const char*>{"render_scale", "0.36"},
-                                   {"fsr", "1"}, {"fsr_half", "0"}, {"fsr_sharpness", "70"}})
-                if (SaveSetting(path, kv.first, kv.second)) SetProfileValue(cfg, kv.first, kv.second);
-            // v8 changes no value: render_scale 0.36 now really gives 456x256 (the 288-line floor is gone), and the
-            // save flushes are coalesced. The tag only records that this file has seen this build's presets.
-            for (const auto& kv : {std::pair<const char*, const char*>{"render_scale", "0.36"}})
-                if (older || text.find("device_profile_applied = sd675v7") == std::string::npos)
-                    if (SaveSetting(path, kv.first, kv.second)) SetProfileValue(cfg, kv.first, kv.second);
-            if (older || text.find("device_profile_applied = sd675v7") == std::string::npos)
-                for (const auto& kv : {std::pair<const char*, const char*>{"fsr", "1"}, {"fsr_half", "0"},
-                                       {"fsr_sharpness", "70"}})
-                    if (SaveSetting(path, kv.first, kv.second)) SetProfileValue(cfg, kv.first, kv.second);
-            // v9: relaxed_fp (mediump fragment arithmetic) and prepass_small 600 on, fsr_sharpness 70 written.
-            for (const auto& kv : {std::pair<const char*, const char*>{"relaxed_fp", "1"}, {"prepass_small", "600"},
-                                   {"fsr", "1"}, {"fsr_half", "0"}, {"fsr_sharpness", "70"}})
-                if (SaveSetting(path, kv.first, kv.second)) SetProfileValue(cfg, kv.first, kv.second);
+            migrate("depth_discard", "0");
+            // v6: split_submit 1 (a 753-draw single submission was the last thing before a GPU fault, twice with
+            // split_submit 0), fsr_half 0 (FP16 FSR drew red/green noise).
+            migrate("split_submit", "1");
+            // v4/v8: quarter-size effect buffers not drawn, depth pre-pass kept (skip_prepass 0: no gain on Adreno).
+            migrate("render_scale", "0.36");
+            migrate("skip_lowres_fx", "1");
+            migrate("skip_prepass", "0");
+            // v7/v9: FSR 1 in full precision on, sharpness 70, relaxed_fp (mediump fragment arithmetic) and
+            // prepass_small 600 on.
+            migrate("fsr", "1");
+            migrate("fsr_half", "0");
+            migrate("fsr_sharpness", "70");
+            migrate("relaxed_fp", "1");
+            migrate("prepass_small", "600");
             SaveSetting(path, "device_profile_applied", "sd675v9");
-            LOGI(kTag, "device profile: preset v9 applied (relaxed_fp 1, prepass_small 600, fsr 1, fsr_half 0, fsr_sharpness 70)");
+            LOGI(kTag, "device profile: preset v9 migration applied to missing keys only (explicit settings.txt keys kept; "
+                 "preset: relaxed_fp 1, prepass_small 600, fsr 1, fsr_half 0, fsr_sharpness 70)");
         }
         return;
     }
@@ -1206,6 +1197,9 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
     LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d, depth_discard %d, pvr_safe %d, perf_hints %d, pipeline_preload %d",
          cfg->cpu_scaling, cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu), int(cfg->depth_discard),
          int(cfg->pvr_safe), int(cfg->perf_hints), int(cfg->pipeline_preload));
+    LOGI(kTag, "settings: fsr_sharpness %d, relaxed_fp %d, prepass_small %d, ab_log %d, vs_taint %d, split_draws %d, split_max %d",
+         cfg->fsr_sharpness, int(cfg->relaxed_fp), cfg->prepass_small, int(cfg->ab_log), int(cfg->vs_taint),
+         cfg->split_draws, cfg->split_max);
     LOGI(kTag, "settings: early_depth %d", int(cfg->early_depth));
     if (!g_custom_game_dir.empty()) LOGI(kTag, "settings: game_dir %s", g_custom_game_dir.c_str());
     LOGI(kTag, "settings: touch controls %s, opacity %.2f, camera speed %.2f%s", g_touch.enabled ? "on" : "off",

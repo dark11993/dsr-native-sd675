@@ -35,6 +35,25 @@ struct TexRef {
     int level = 0, layer = 0;
     int view_levels = 0, view_layers = 0;  // 0: all from level/layer on
     int view_format = 0;                    // NVN format the view reinterprets the texture as (0: its own)
+
+    bool operator==(const TexRef& o) const {
+        if (valid != o.valid || addr != o.addr || level != o.level || layer != o.layer ||
+            view_levels != o.view_levels || view_layers != o.view_layers || view_format != o.view_format)
+            return false;
+        const TextureState& a = tex;
+        const TextureState& b = o.tex;
+        if (a.pool != b.pool || a.offset != b.offset || a.target != b.target || a.format != b.format ||
+            a.width != b.width || a.height != b.height || a.depth != b.depth || a.levels != b.levels ||
+            a.samples != b.samples || a.flags != b.flags || a.stride != b.stride ||
+            a.packaged_data != b.packaged_data)
+            return false;
+        for (int i = 0; i < 4; i++)
+            if (a.swizzle[i] != b.swizzle[i]) return false;
+        for (int i = 0; i < 8; i++)
+            if (a.packaged_layout[i] != b.packaged_layout[i]) return false;
+        return true;
+    }
+    bool operator!=(const TexRef& o) const { return !(*this == o); }
 };
 
 struct CopyRegion {  // NVNcopyRegion
@@ -81,12 +100,18 @@ enum class CmdType : uint8_t {
 struct BufferRange {  // NVNbufferRange
     uint64_t address = 0;
     uint64_t size = 0;
+    bool operator==(const BufferRange& o) const { return address == o.address && size == o.size; }
+    bool operator!=(const BufferRange& o) const { return !(*this == o); }
 };
 
 struct BoundTexture {
     TexRef texture;
     SamplerObj sampler;
     bool valid = false;
+    bool operator==(const BoundTexture& o) const {
+        return valid == o.valid && texture == o.texture && sampler == o.sampler;
+    }
+    bool operator!=(const BoundTexture& o) const { return !(*this == o); }
 };
 
 struct DrawParams {
